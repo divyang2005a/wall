@@ -1,0 +1,2849 @@
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  BookmarkCheck,
+  Box,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  Expand,
+  Eye,
+  FolderPlus,
+  Grid3X3,
+  Heart,
+  ImagePlus,
+  LayoutGrid,
+  Loader2,
+  Maximize2,
+  Minus,
+  PenTool,
+  Plus,
+  Redo2,
+  RefreshCw,
+  RotateCcw,
+  Scan,
+  ShieldAlert,
+  SlidersHorizontal,
+  Sparkles,
+  SquareDashed,
+  Trash2,
+  Undo2,
+  Upload,
+  Wand2,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react'
+import { apiUrl } from '../utils/api'
+import { getSampleRooms } from '../utils/sampleRooms'
+import {
+  buildWallEditMaskDataUrl,
+  computePerspectiveGridLines,
+  getMaterialPreviewDataUrl,
+  imageElementToPngDataUrl,
+  loadImageElement,
+  orderQuadCorners,
+  renderPolygonDemoWallVisualization,
+} from '../utils/textureEngine'
+
+const PIPELINE_STAGES = [
+  { id: 1, label: 'Photograph uploaded' },
+  { id: 2, label: 'Analyzing room' },
+  { id: 3, label: 'Detecting walls' },
+  { id: 4, label: 'Preparing material' },
+  { id: 5, label: 'Rendering preview' },
+  { id: 6, label: 'Saving result' },
+  { id: 7, label: 'Completed' },
+]
+
+const VARIATIONS = [
+  { id: 'natural', label: 'Natural Daylight', scale: 1, warmth: 0, contrast: 1, opacity: 0.9 },
+  { id: 'warm', label: 'Warm Evening', scale: 1, warmth: 18, contrast: 1.06, opacity: 0.92 },
+  { id: 'bold', label: 'Large Scale', scale: 1.38, warmth: 4, contrast: 1.08, opacity: 0.94 },
+  { id: 'subtle', label: 'Soft Architectural', scale: 0.8, warmth: -6, contrast: 0.96, opacity: 0.86 },
+]
+
+const CATEGORY_SHORT_LABELS = {
+  'wall-tiles': 'Tiles',
+  'wooden-wall': 'Wooden Panels',
+  'marble-stone': 'Marble',
+  wallpaper: 'Wallpaper',
+  'decorative-panels': 'Decorative Panels',
+  'wall-textures': 'Wall Textures',
+}
+
+const LAST_PROJECT_KEY = 'atelier_last_project_id'
+const LAST_ROOM_KEY = 'atelier_last_room_id'
+
+const DEFAULT_GRID_CONFIG = {
+  showGrid: true,
+  showGridLines: true,
+  mode: 'custom', // 'custom' | 'real'
+  cols: 8,
+  rows: 4,
+  tileWidthMm: 600,
+  tileHeightMm: 1200,
+  groutMm: 3,
+  groutColor: '#DCD5CA',
+  groutOpacity: 0.85,
+  groutStyle: 'solid', // 'solid' | 'recessed' | 'flush'
+  tilePattern: 'straight', // 'straight' | 'brick' | 'herringbone' | 'vertical-stack' | 'horizontal-stack' | 'diagonal'
+  wallWidthMm: 3600,
+  wallHeightMm: 2700,
+  hasWallMeasurements: false,
+  textureScale: 1,
+  textureRotation: 0,
+  textureOffsetX: 0,
+  textureOffsetY: 0,
+  textureBrightness: 1,
+  textureRepeat: 1,
+}
+
+export default function WallStudio({
+  categories,
+  materials,
+  selectedMaterial,
+  onSelectMaterial,
+  favorites,
+  onToggleFavorite,
+}) {
+  const sampleRooms = useMemo(() => getSampleRooms(), [])
+
+  // Separate originalImage and designedImage states
+  const [originalImage, setOriginalImage] = useState(() => ({
+    url: sampleRooms[0].dataUrl,
+    name: sampleRooms[0].name,
+    isObjectUrl: false,
+    isCustom: false,
+    naturalWidth: 1280,
+    naturalHeight: 840,
+  }))
+  const [designedImage, setDesignedImage] = useState(null)
+
+  // One-time Room Analysis, Multi-Wall Polygons & Exclusions
+  const [projectId, setProjectId] = useState(null)
+  const [imageHash, setImageHash] = useState('sample-0')
+  const [roomAnalysis, setRoomAnalysis] = useState(() => ({
+    roomType: sampleRooms[0].name,
+    lighting: 'Natural daylight',
+  }))
+  const [walls, setWalls] = useState(() => [
+    {
+      id: 'wall-1',
+      label: 'Main Feature Wall',
+      selected: true,
+      polygon: sampleRooms[0].wallQuad,
+    },
+  ])
+  const [exclusions, setExclusions] = useState(() =>
+    (sampleRooms[0].exclusionRects || []).map((r, i) => ({
+      id: `excl-${i + 1}`,
+      type: 'furniture',
+      label: `Excluded Object ${i + 1}`,
+      polygon: [
+        { x: r.x, y: r.y },
+        { x: r.x + r.w, y: r.y },
+        { x: r.x + r.w, y: r.y + r.h },
+        { x: r.x, y: r.y + r.h },
+      ],
+    }))
+  )
+
+  const [drawMode, setDrawMode] = useState('none') // 'none' | 'wall-poly' | 'exclusion-box'
+  const [draftPoints, setDraftPoints] = useState([])
+  const [exclStart, setExclStart] = useState(null)
+  const [showMaskOverlay, setShowMaskOverlay] = useState(true)
+  const [draggingVertex, setDraggingVertex] = useState(null)
+
+  // UI & Usage Counters
+  const [currentStage, setCurrentStage] = useState(0)
+  const [isBusy, setIsBusy] = useState(false)
+  const [aiModel, setAiModel] = useState('gemini-3.1-flash-image')
+  const [activeVariation, setActiveVariation] = useState(VARIATIONS[0])
+  const [viewMode, setViewMode] = useState('compare') // 'original' | 'compare' | 'designed'
+  const [sliderPos, setSliderPos] = useState(50)
+  const [zoom, setZoom] = useState(1)
+  const [fullscreen, setFullscreen] = useState(false)
+  const [apiError, setApiError] = useState('')
+  const [polygonToast, setPolygonToast] = useState('')
+  const [adminDiagnostic, setAdminDiagnostic] = useState('')
+  const [showDiagnostics, setShowDiagnostics] = useState(false)
+  const [resultMode, setResultMode] = useState(null) // 'local' | 'ai' | null
+  const [statusMessage, setStatusMessage] = useState('')
+  const [isDraggingFile, setIsDraggingFile] = useState(false)
+  const [usageStats, setUsageStats] = useState({
+    totalAnalysisRequests: 0,
+    cachedAnalysisReuseCount: 0,
+    imageGenerationRequests: 0,
+  })
+  const [localPreviewCount, setLocalPreviewCount] = useState(0)
+
+  // Category & Filter states
+  const [studioCategory, setStudioCategory] = useState('all')
+  const [colorFilter, setColorFilter] = useState('all')
+  const [textureFilter, setTextureFilter] = useState('all')
+  const [finishFilter, setFinishFilter] = useState('all')
+  const [pendingMaterial, setPendingMaterial] = useState(selectedMaterial)
+  const [gridConfig, setGridConfig] = useState(DEFAULT_GRID_CONFIG)
+
+  // Multi-Wall Room Project State
+  const [roomProject, setRoomProject] = useState(null) // { id, roomName, walls: [] }
+  const [roomNameDraft, setRoomNameDraft] = useState('Living Room')
+  const [activeRoomWallId, setActiveRoomWallId] = useState(null)
+  const [activeWallSlot, setActiveWallSlot] = useState('front')
+  const [selectedWallIds, setSelectedWallIds] = useState([])
+  const [studioWorkspaceView, setStudioWorkspaceView] = useState('wall') // '3d' | 'wall' | 'overview'
+  const [overviewFilter, setOverviewFilter] = useState('all')
+  const [roomPreviewMap, setRoomPreviewMap] = useState({})
+  const [undoStack, setUndoStack] = useState([])
+  const [redoStack, setRedoStack] = useState([])
+  const [pendingBulkAction, setPendingBulkAction] = useState(null)
+  const [uploadProgress, setUploadProgress] = useState('')
+  const multiFileInputRef = useRef(null)
+
+  // Phase 4: Custom Uploaded Designs State
+  const [customMaterials, setCustomMaterials] = useState([])
+  const [customDesignDraft, setCustomDesignDraft] = useState(null) // { rawUrl, name, materialType, cropZoom }
+  const customDesignInputRef = useRef(null)
+  const [quotaExhausted, setQuotaExhausted] = useState(false)
+  const [imageLoadVersion, setImageLoadVersion] = useState(0)
+
+  const getReadableScanStatus = (rawStatus, isScanningThisWall = false) => {
+    if (isScanningThisWall) return 'Scanning'
+    if (rawStatus === 'scanned' || rawStatus === 'cached') return 'Scan completed'
+    if (rawStatus === 'quota_exhausted') return 'AI quota exhausted'
+    if (rawStatus === 'failed') return 'Scan failed'
+    return 'Not scanned'
+  }
+
+  const effectiveCols =
+    gridConfig.mode === 'real'
+      ? Math.min(50, Math.max(1, Math.round(gridConfig.wallWidthMm / Math.max(50, gridConfig.tileWidthMm + gridConfig.groutMm))))
+      : gridConfig.cols
+  const effectiveRows =
+    gridConfig.mode === 'real'
+      ? Math.min(50, Math.max(1, Math.round(gridConfig.wallHeightMm / Math.max(50, gridConfig.tileHeightMm + gridConfig.groutMm))))
+      : gridConfig.rows
+
+  const stepHorizontalGrid = (delta) => {
+    setGridConfig((g) => {
+      const base = g.mode === 'real' ? effectiveCols : g.cols
+      return {
+        ...g,
+        mode: 'custom',
+        cols: Math.min(50, Math.max(1, base + delta)),
+      }
+    })
+  }
+
+  const stepVerticalGrid = (delta) => {
+    setGridConfig((g) => {
+      const base = g.mode === 'real' ? effectiveRows : g.rows
+      return {
+        ...g,
+        mode: 'custom',
+        rows: Math.min(50, Math.max(1, base + delta)),
+      }
+    })
+  }
+
+  const fileInputRef = useRef(null)
+  const stageRef = useRef(null)
+  const loadedImageRef = useRef(null)
+  const activeObjectUrlRef = useRef(null)
+  const inFlightWallScansRef = useRef(new Set())
+  const scanAbortControllerRef = useRef(null)
+  const [scanningWallId, setScanningWallId] = useState(null)
+  const previewCacheRef = useRef(new Map()) // In-memory cache of rendered local previews
+
+  const refreshUsageStats = useCallback(async () => {
+    try {
+      const res = await fetch(apiUrl('/api/usage'))
+      const data = await res.json()
+      if (data.usage) setUsageStats(data.usage)
+      if (data.quotaState) setQuotaExhausted(Boolean(data.quotaState.dailyQuotaExhausted))
+    } catch {
+      // ignore when offline
+    }
+  }, [])
+
+  const allMaterials = useMemo(
+    () => [...customMaterials, ...materials],
+    [customMaterials, materials]
+  )
+
+  // Helper to render any room wall locally (0 AI calls) for Room Overview & Bulk Apply
+  const renderRoomWallPreview = useCallback(async (rw, mat, gridOverride = null) => {
+    if (mat?.isCustom && mat?.referenceImage) {
+      await loadImageElement(mat.referenceImage)
+    }
+    return new Promise((resolve) => {
+      if (!rw || !mat || !rw.walls?.some((w) => w.selected && w.polygon?.length >= 3)) {
+        resolve(null)
+        return
+      }
+      const img = new Image()
+      img.onload = () => {
+        const d = gridOverride || rw.design || {}
+        const out = renderPolygonDemoWallVisualization({
+          sourceImage: img,
+          wallPolygons: rw.walls.filter((w) => w.selected).map((w) => w.polygon),
+          exclusions: rw.exclusions || [],
+          material: mat,
+          variation: VARIATIONS.find((v) => v.id === (d.variation || 'natural')) || VARIATIONS[0],
+          gridConfig: {
+            showGrid: d.showGrid ?? true,
+            showGridLines: d.showGridLines ?? true,
+            cols: d.gridColumns ?? 8,
+            rows: d.gridRows ?? 4,
+            groutMm: d.groutGap ?? 3,
+            groutColor: d.groutColor || '#DCD5CA',
+            groutOpacity: d.groutOpacity ?? 0.85,
+            groutStyle: d.groutStyle || 'solid',
+            tilePattern: d.tilePattern || 'straight',
+            textureScale: d.textureScale ?? 1,
+            textureRotation: d.textureRotation ?? 0,
+            textureOffsetX: d.textureOffsetX ?? 0,
+            textureOffsetY: d.textureOffsetY ?? 0,
+            textureBrightness: d.textureBrightness ?? 1,
+            textureRepeat: d.textureRepeat ?? 1,
+          },
+        })
+        resolve(out.toDataURL('image/png'))
+      }
+      img.onerror = () => resolve(null)
+      img.src = rw.originalImage
+    })
+  }, [])
+
+  const loadRoomWallIntoEditor = useCallback(
+    (rw, materialsPool = null) => {
+      if (!rw) return
+      setActiveRoomWallId(rw.id)
+      setActiveWallSlot(rw.wallSlot || 'front')
+      setImageHash(rw.imageHash || rw.id)
+      setOriginalImage({
+        url: rw.originalImage,
+        name: rw.wallName,
+        isObjectUrl: false,
+        isCustom: true,
+        naturalWidth: 16,
+        naturalHeight: 10,
+      })
+      const wallPolys =
+        Array.isArray(rw.walls) && rw.walls.length > 0
+          ? rw.walls
+          : [
+              {
+                id: 'wall-1',
+                label: rw.wallName,
+                selected: true,
+                polygon: [
+                  { x: 0.08, y: 0.08 },
+                  { x: 0.92, y: 0.08 },
+                  { x: 0.92, y: 0.72 },
+                  { x: 0.08, y: 0.72 },
+                ],
+              },
+            ]
+      setWalls(wallPolys)
+      setExclusions(rw.exclusions || [])
+
+      const d = rw.design || {}
+      setGridConfig((prev) => ({
+        ...prev,
+        mode: d.gridMode || 'custom',
+        cols: d.gridColumns ?? 8,
+        rows: d.gridRows ?? 4,
+        groutMm: d.groutGap ?? 3,
+        groutColor: d.groutColor || '#DCD5CA',
+        groutOpacity: d.groutOpacity ?? 0.85,
+        groutStyle: d.groutStyle || 'solid',
+        tilePattern: d.tilePattern || 'straight',
+        tileWidthMm: d.tileWidthMm ?? 600,
+        tileHeightMm: d.tileHeightMm ?? 1200,
+        wallWidthMm: d.wallWidthMm ?? 3600,
+        wallHeightMm: d.wallHeightMm ?? 2700,
+        hasWallMeasurements: Boolean(d.hasWallMeasurements ?? false),
+        showGrid: d.showGrid ?? true,
+        showGridLines: d.showGridLines ?? true,
+        textureScale: d.textureScale ?? 1,
+        textureRotation: d.textureRotation ?? 0,
+        textureOffsetX: d.textureOffsetX ?? 0,
+        textureOffsetY: d.textureOffsetY ?? 0,
+        textureBrightness: d.textureBrightness ?? 1,
+        textureRepeat: d.textureRepeat ?? 1,
+      }))
+      const vObj = VARIATIONS.find((v) => v.id === (d.variation || 'natural')) || VARIATIONS[0]
+      setActiveVariation(vObj)
+
+      const pool = materialsPool || allMaterials
+      const mat = pool.find((m) => m.id === d.materialId) || null
+      if (mat) {
+        if (mat.isCustom && mat.referenceImage) {
+          loadImageElement(mat.referenceImage).then(() => {
+            setPendingMaterial(mat)
+            onSelectMaterial(mat)
+          })
+        } else {
+          setPendingMaterial(mat)
+          onSelectMaterial(mat)
+        }
+      } else {
+        setDesignedImage(null)
+        setResultMode(null)
+        setViewMode('original')
+      }
+    },
+    [materials, onSelectMaterial]
+  )
+
+  // Restore last Single Wall Project from SQLite on page refresh (0 AI calls!)
+  useEffect(() => {
+    refreshUsageStats()
+    const savedId = localStorage.getItem(LAST_PROJECT_KEY)
+    if (!savedId) return
+    fetch(apiUrl(`/api/wall/projects/${savedId}`))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        const proj = data?.project
+        if (!proj || !proj.original_image) return
+        const latest = proj.analyses?.[0]
+        setProjectId(proj.id)
+        setImageHash(proj.image_hash || proj.id)
+        setStudioWorkspaceView('wall')
+        setOriginalImage({
+          url: proj.original_image,
+          name: proj.room_label || 'Restored Room',
+          isObjectUrl: false,
+          isCustom: true,
+          naturalWidth: 16,
+          naturalHeight: 10,
+        })
+        if (latest) {
+          setRoomAnalysis(latest.analysis || null)
+          const rawWalls = Array.isArray(latest.walls) ? latest.walls : []
+          const hasAnySelected = rawWalls.some((w) => w.selected)
+          setWalls(
+            rawWalls.map((w, idx) => ({
+              ...w,
+              selected: hasAnySelected ? Boolean(w.selected) : idx === 0,
+            }))
+          )
+          setExclusions(latest.exclusions || [])
+        }
+        const savedDesign = proj.generations?.[0] || proj.designs?.[0]
+        if (savedDesign) {
+          const mat = allMaterials.find((m) => m.id === savedDesign.material_id) || null
+          if (mat) {
+            setPendingMaterial(mat)
+            onSelectMaterial(mat)
+          }
+          if (savedDesign.variation) {
+            const vObj = VARIATIONS.find((v) => v.id === savedDesign.variation)
+            if (vObj) setActiveVariation(vObj)
+          }
+          if (savedDesign.generated_image) {
+            setDesignedImage(savedDesign.generated_image)
+            setResultMode(savedDesign.generation_provider === 'gemini' ? 'ai' : 'local')
+            setViewMode('compare')
+          }
+        }
+        setStatusMessage('Restored saved room & wall analysis from database (0 AI calls).')
+      })
+      .catch(() => {})
+  }, [refreshUsageStats]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    return () => {
+      if (activeObjectUrlRef.current) {
+        URL.revokeObjectURL(activeObjectUrlRef.current)
+      }
+    }
+  }, [])
+
+  // Local Material Application Engine (ZERO Gemini API calls)
+  const applyMaterialLocally = useCallback(
+    (
+      mat,
+      activeWalls = walls,
+      activeExclusions = exclusions,
+      variation = activeVariation,
+      grid = { ...gridConfig, cols: effectiveCols, rows: effectiveRows }
+    ) => {
+      const imgEl = loadedImageRef.current
+      if (!imgEl || !mat) return
+      const selectedPolys = activeWalls
+        .filter((w) => w.selected && w.polygon?.length >= 3)
+        .map((w) => w.polygon)
+
+      if (selectedPolys.length === 0) {
+        setDesignedImage(null)
+        setResultMode(null)
+        return
+      }
+
+      const cacheKey = `${imageHash}_${mat.id}_${variation.id}_${grid.cols}x${grid.rows}_${grid.groutMm}_${grid.groutColor}_${grid.groutOpacity}_${grid.groutStyle}_${grid.tilePattern}_${grid.showGrid}_${grid.showGridLines}_${grid.textureScale ?? 1}_${grid.textureRotation ?? 0}_${grid.textureOffsetX ?? 0}_${grid.textureOffsetY ?? 0}_${grid.textureBrightness ?? 1}_${grid.textureRepeat ?? 1}_${JSON.stringify(selectedPolys)}_${activeExclusions.length}`
+      if (previewCacheRef.current.has(cacheKey)) {
+        const cachedUrl = previewCacheRef.current.get(cacheKey)
+        setDesignedImage(cachedUrl)
+        if (activeRoomWallId) {
+          setRoomPreviewMap((prev) => ({ ...prev, [activeRoomWallId]: cachedUrl }))
+        }
+        setResultMode('local')
+        setViewMode('compare')
+        setLocalPreviewCount((c) => c + 1)
+        setStatusMessage(`Instant cached preview for "${mat.name}" (0 AI calls).`)
+        return
+      }
+
+      const outCanvas = renderPolygonDemoWallVisualization({
+        sourceImage: imgEl,
+        wallPolygons: selectedPolys,
+        exclusions: activeExclusions,
+        material: mat,
+        variation,
+        gridConfig: grid,
+      })
+      const url = outCanvas.toDataURL('image/png')
+      // Keep cache bounded
+      if (previewCacheRef.current.size > 30) {
+        const firstKey = previewCacheRef.current.keys().next().value
+        previewCacheRef.current.delete(firstKey)
+      }
+      previewCacheRef.current.set(cacheKey, url)
+
+      setDesignedImage(url)
+      if (activeRoomWallId) {
+        setRoomPreviewMap((prev) => ({ ...prev, [activeRoomWallId]: url }))
+      }
+      setResultMode('local')
+      setViewMode('compare')
+      setLocalPreviewCount((c) => c + 1)
+      setStatusMessage(`Local preview rendered for "${mat.name}" (0 AI calls).`)
+    },
+    [walls, exclusions, activeVariation, imageHash, gridConfig, effectiveCols, effectiveRows, activeRoomWallId]
+  )
+
+  // Sync when parent selects a material from the bottom gallery
+  useEffect(() => {
+    if (selectedMaterial) {
+      setPendingMaterial(selectedMaterial)
+      if (loadedImageRef.current && walls.some((w) => w.selected)) {
+        applyMaterialLocally(selectedMaterial)
+      }
+    }
+  }, [selectedMaterial]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Re-render locally when lighting variation or grid settings change (ZERO AI calls)
+  useEffect(() => {
+    if (pendingMaterial && loadedImageRef.current && walls.some((w) => w.selected)) {
+      applyMaterialLocally(pendingMaterial, walls, exclusions, activeVariation, {
+        ...gridConfig,
+        cols: effectiveCols,
+        rows: effectiveRows,
+      })
+    }
+    if (roomProject && activeRoomWallId) {
+      syncActiveWallToRoom(
+        {
+          gridColumns: effectiveCols,
+          gridRows: effectiveRows,
+          groutGap: gridConfig.groutMm,
+          groutColor: gridConfig.groutColor,
+          groutOpacity: gridConfig.groutOpacity,
+          groutStyle: gridConfig.groutStyle,
+          tilePattern: gridConfig.tilePattern,
+          tileWidthMm: gridConfig.tileWidthMm,
+          tileHeightMm: gridConfig.tileHeightMm,
+          wallWidthMm: gridConfig.wallWidthMm,
+          wallHeightMm: gridConfig.wallHeightMm,
+          hasWallMeasurements: gridConfig.hasWallMeasurements,
+          gridMode: gridConfig.mode,
+          showGrid: gridConfig.showGrid,
+          showGridLines: gridConfig.showGridLines,
+          textureScale: gridConfig.textureScale,
+          textureRotation: gridConfig.textureRotation,
+          textureOffsetX: gridConfig.textureOffsetX,
+          textureOffsetY: gridConfig.textureOffsetY,
+          textureBrightness: gridConfig.textureBrightness,
+          textureRepeat: gridConfig.textureRepeat,
+          variation: activeVariation.id,
+        },
+        false
+      )
+    }
+  }, [
+    activeVariation,
+    effectiveCols,
+    effectiveRows,
+    gridConfig.groutMm,
+    gridConfig.groutColor,
+    gridConfig.groutOpacity,
+    gridConfig.groutStyle,
+    gridConfig.tilePattern,
+    gridConfig.tileWidthMm,
+    gridConfig.tileHeightMm,
+    gridConfig.wallWidthMm,
+    gridConfig.wallHeightMm,
+    gridConfig.hasWallMeasurements,
+    gridConfig.mode,
+    gridConfig.showGrid,
+    gridConfig.showGridLines,
+    gridConfig.textureScale,
+    gridConfig.textureRotation,
+    gridConfig.textureOffsetX,
+    gridConfig.textureOffsetY,
+    gridConfig.textureBrightness,
+    gridConfig.textureRepeat,
+  ]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Load originalImage into HTMLImageElement
+  useEffect(() => {
+    const img = new Image()
+    img.onload = () => {
+      loadedImageRef.current = img
+      setOriginalImage((prev) =>
+        prev.naturalWidth === img.naturalWidth && prev.naturalHeight === img.naturalHeight
+          ? prev
+          : { ...prev, naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight }
+      )
+      setImageLoadVersion((v) => v + 1)
+    }
+    img.src = originalImage.url
+  }, [originalImage.url])
+
+  // Re-render local preview whenever image finishes loading or wall/material state settles
+  useEffect(() => {
+    if (
+      imageLoadVersion > 0 &&
+      loadedImageRef.current &&
+      pendingMaterial &&
+      walls.some((w) => w.selected && w.polygon?.length >= 3)
+    ) {
+      applyMaterialLocally(pendingMaterial, walls, exclusions, activeVariation, {
+        ...gridConfig,
+        cols: effectiveCols,
+        rows: effectiveRows,
+      })
+    }
+  }, [imageLoadVersion]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // One-Time Gemini Room Analysis (cached by SHA-256 hash in SQLite)
+  const runRoomAnalysis = async (imgElOrPayload = loadedImageRef.current, forceReanalyze = false) => {
+    const isDirectPayload =
+      imgElOrPayload && typeof imgElOrPayload === 'object' && typeof imgElOrPayload.dataUrl === 'string'
+    let dataUrl = isDirectPayload ? imgElOrPayload.dataUrl : null
+    let width = isDirectPayload ? imgElOrPayload.width : null
+    let height = isDirectPayload ? imgElOrPayload.height : null
+    const roomLabel = isDirectPayload ? imgElOrPayload.roomLabel : originalImage.name
+
+    if (!dataUrl) {
+      if (typeof originalImage.url === 'string' && originalImage.url.startsWith('data:image/')) {
+        dataUrl = originalImage.url
+        width = originalImage.naturalWidth || imgElOrPayload?.naturalWidth
+        height = originalImage.naturalHeight || imgElOrPayload?.naturalHeight
+      } else if (imgElOrPayload) {
+        const encoded = imageElementToPngDataUrl(imgElOrPayload, 1024)
+        dataUrl = encoded.dataUrl
+        width = encoded.width
+        height = encoded.height
+      }
+    }
+    if (!dataUrl) return
+
+    if (inFlightWallScansRef.current.has('single-room')) return
+    inFlightWallScansRef.current.add('single-room')
+    setScanningWallId('single-room')
+    setIsBusy(true)
+    setApiError('')
+    setCurrentStage(2)
+    setStatusMessage(
+      forceReanalyze
+        ? 'Re-analyzing room photograph with Gemini Vision…'
+        : 'Scanning wall with AI (or reusing saved analysis)…'
+    )
+
+    try {
+      if (scanAbortControllerRef.current) {
+        scanAbortControllerRef.current.abort()
+      }
+      const controller = new AbortController()
+      scanAbortControllerRef.current = controller
+      setCurrentStage(3)
+      const res = await fetch(apiUrl('/api/wall/analyze'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          imageDataUrl: dataUrl,
+          width,
+          height,
+          roomLabel,
+          projectId: forceReanalyze ? projectId : undefined,
+          forceReanalyze,
+        }),
+      })
+      const data = await res.json()
+      if (data.projectId) {
+        setProjectId(data.projectId)
+        localStorage.setItem(LAST_PROJECT_KEY, data.projectId)
+      }
+      if (data.imageHash) setImageHash(data.imageHash)
+      if (data.usage) setUsageStats(data.usage)
+      if (data.quotaState) setQuotaExhausted(Boolean(data.quotaState.dailyQuotaExhausted))
+      const code = data.errorCode || data.classification
+      if (code === 'daily_quota_exhausted') setQuotaExhausted(true)
+
+      if (!res.ok) {
+        const mappedMessage =
+          code === 'daily_quota_exhausted'
+            ? 'AI scanning quota exhausted. You can continue designing manually.'
+            : code === 'rate_limit_exceeded'
+              ? 'AI scanning is temporarily busy. Please try again shortly.'
+              : code === 'scan_in_progress'
+                ? 'AI scan is already in progress for this photograph.'
+                : data.userMessage || 'AI wall analysis failed. Please try again.'
+        setApiError(mappedMessage)
+        setAdminDiagnostic(
+          data.diagnostic || `Gemini analysis HTTP ${res.status}: ${data.error || 'Failed'}`
+        )
+        setCurrentStage(0)
+        return
+      }
+
+      setAdminDiagnostic('')
+      const detectedWalls = (data.analysis?.walls || []).map((w, idx) => ({
+        ...w,
+        id: w.id || `wall-${idx + 1}`,
+        selected: idx === 0,
+      }))
+      const detectedExclusions = data.analysis?.exclusions || []
+      setRoomAnalysis(data.analysis)
+      setWalls(detectedWalls)
+      setExclusions(detectedExclusions)
+      setDrawMode('none')
+      setCurrentStage(7)
+      setStatusMessage(
+        data.cached
+          ? `Reused saved wall analysis from database (0 new AI calls). Select any material to preview.`
+          : `One-time Gemini analysis saved (${detectedWalls.length} wall(s), ${detectedExclusions.length} exclusion(s)). Select any material to preview locally.`
+      )
+
+      if (pendingMaterial && detectedWalls.some((w) => w.selected)) {
+        applyMaterialLocally(pendingMaterial, detectedWalls, detectedExclusions, activeVariation)
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError') return
+      setApiError('Unable to reach AI wall analysis service. Please try again.')
+      setAdminDiagnostic(`Network/Analysis error: ${err.message}`)
+      setCurrentStage(0)
+    } finally {
+      inFlightWallScansRef.current.delete('single-room')
+      setScanningWallId(null)
+      setIsBusy(false)
+    }
+  }
+
+  // Instant local preview via URL.createObjectURL(file)
+  const readAndOptimizeImage = (file) =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onerror = () => reject(new Error(`Failed to read ${file.name}`))
+      reader.onload = (ev) => {
+        const rawUrl = ev.target.result
+        const img = new Image()
+        img.onerror = () => reject(new Error(`Invalid image ${file.name}`))
+        img.onload = () => {
+          const maxDim = 1600
+          const nw = img.naturalWidth || 1200
+          const nh = img.naturalHeight || 800
+          const ratio = Math.min(1, maxDim / Math.max(nw, nh))
+          const w = Math.max(1, Math.round(nw * ratio))
+          const h = Math.max(1, Math.round(nh * ratio))
+          const c = document.createElement('canvas')
+          c.width = w
+          c.height = h
+          c.getContext('2d').drawImage(img, 0, 0, w, h)
+          resolve({
+            dataUrl: c.toDataURL('image/jpeg', 0.88),
+            width: w,
+            height: h,
+          })
+        }
+        img.src = rawUrl
+      }
+      reader.readAsDataURL(file)
+    })
+
+  const handleFile = async (file) => {
+    if (!file) return
+    const validTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp']
+    if (!validTypes.includes(file.type)) {
+      setApiError('Invalid file format. Please upload a JPG, JPEG, PNG, or WEBP photograph.')
+      return
+    }
+    if (file.size > 12 * 1024 * 1024) {
+      setApiError('File size exceeds 12 MB limit. Please upload a smaller photograph.')
+      return
+    }
+
+    // If a room wall is active, replace ONLY that wall's photo in the room
+    if (roomProject && activeRoomWallId) {
+      setIsBusy(true)
+      try {
+        const { dataUrl } = await readAndOptimizeImage(file)
+        const res = await fetch(apiUrl(`/api/rooms/${roomProject.id}/walls/${activeRoomWallId}`), {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            originalImage: dataUrl,
+            wallName: file.name.replace(/\.[^/.]+$/, ''),
+          }),
+        })
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.error || 'Failed to replace wall photo')
+        if (data.wall) {
+          setRoomProject((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  walls: prev.walls.map((w) => (w.id === activeRoomWallId ? data.wall : w)),
+                }
+              : prev
+          )
+          loadRoomWallIntoEditor(data.wall)
+          setStatusMessage(`Replaced photo for "${data.wall.wallName}".`)
+        }
+      } catch (err) {
+        setApiError(`Failed to replace wall photo: ${err.message}`)
+      } finally {
+        setIsBusy(false)
+      }
+      return
+    }
+
+    if (activeObjectUrlRef.current) {
+      URL.revokeObjectURL(activeObjectUrlRef.current)
+      activeObjectUrlRef.current = null
+    }
+
+    previewCacheRef.current.clear()
+    setCurrentStage(1)
+    setApiError('')
+    setProjectId(null)
+    setDesignedImage(null)
+    setResultMode(null)
+    setRoomAnalysis(null)
+    setWalls([])
+    setExclusions([])
+    setDraftPoints([])
+    setViewMode('original')
+    setZoom(1)
+
+    const { dataUrl, width, height } = await readAndOptimizeImage(file)
+    setOriginalImage({
+      url: dataUrl,
+      name: file.name,
+      isObjectUrl: false,
+      isCustom: true,
+      naturalWidth: width,
+      naturalHeight: height,
+    })
+
+    // Automatically run one-time AI wall scan on upload (reuses hash cache if already scanned)
+    await runRoomAnalysis({ dataUrl, width, height, roomLabel: file.name }, false)
+  }
+
+  const handleSelectSampleRoom = (room) => {
+    if (activeObjectUrlRef.current) {
+      URL.revokeObjectURL(activeObjectUrlRef.current)
+      activeObjectUrlRef.current = null
+    }
+    localStorage.removeItem(LAST_PROJECT_KEY)
+    previewCacheRef.current.clear()
+    setApiError('')
+    setProjectId(null)
+    setImageHash(room.id)
+    setRoomAnalysis({ roomType: room.name, lighting: 'Natural daylight' })
+    const roomWalls = [{ id: 'wall-1', label: 'Main Feature Wall', selected: true, polygon: room.wallQuad }]
+    const roomExcl = (room.exclusionRects || []).map((r, i) => ({
+      id: `excl-${i + 1}`,
+      type: 'furniture',
+      label: `Excluded Object ${i + 1}`,
+      polygon: [
+        { x: r.x, y: r.y },
+        { x: r.x + r.w, y: r.y },
+        { x: r.x + r.w, y: r.y + r.h },
+        { x: r.x, y: r.y + r.h },
+      ],
+    }))
+    setWalls(roomWalls)
+    setExclusions(roomExcl)
+    setOriginalImage({
+      url: room.dataUrl,
+      name: room.name,
+      isObjectUrl: false,
+      isCustom: false,
+      naturalWidth: 1280,
+      naturalHeight: 840,
+    })
+    setZoom(1)
+    setStatusMessage(`Loaded sample interior: ${room.name}`)
+  }
+
+  const handleRemoveImage = () => {
+    handleSelectSampleRoom(sampleRooms[0])
+    setStatusMessage('Uploaded photograph removed.')
+  }
+
+  // Sync active wall's independent design & grid state to roomProject + SQLite (0 AI calls)
+  const syncActiveWallToRoom = useCallback(
+    async (designPatch, pushHistory = true) => {
+      if (!roomProject || !activeRoomWallId) return
+      if (pushHistory) {
+        setUndoStack((s) => [...s.slice(-19), JSON.stringify(roomProject)])
+        setRedoStack([])
+      }
+      setRoomProject((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          walls: prev.walls.map((w) =>
+            w.id === activeRoomWallId
+              ? { ...w, design: { ...w.design, ...designPatch } }
+              : w
+          ),
+        }
+      })
+      try {
+        await fetch(apiUrl(`/api/rooms/${roomProject.id}/walls/${activeRoomWallId}`), {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ design: designPatch }),
+        })
+      } catch {
+        // Non-blocking
+      }
+    },
+    [roomProject, activeRoomWallId]
+  )
+
+  const handleCreateRoom = async (name = roomNameDraft) => {
+    try {
+      const res = await fetch(apiUrl('/api/rooms'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roomName: name || 'Living Room' }),
+      })
+      const data = await res.json()
+      if (data.room) {
+        setRoomProject(data.room)
+        setRoomNameDraft(data.room.roomName)
+        setActiveRoomWallId(null)
+        setSelectedWallIds([])
+        setRoomPreviewMap({})
+        setUndoStack([])
+        setRedoStack([])
+        localStorage.setItem(LAST_ROOM_KEY, data.room.id)
+        setStatusMessage(`Created room project "${data.room.roomName}". Upload wall photos to begin.`)
+      }
+    } catch (err) {
+      setApiError(`Unable to create room: ${err.message}`)
+    }
+  }
+
+  const handleMultiWallUpload = async (fileList) => {
+    const files = Array.from(fileList || []).filter((f) =>
+      ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(f.type)
+    )
+    if (files.length === 0) {
+      setApiError('Please select JPG, JPEG, PNG, or WEBP wall photographs.')
+      return
+    }
+
+    setIsBusy(true)
+    setApiError('')
+    try {
+      let targetRoomId = roomProject?.id
+      if (!targetRoomId) {
+        const crRes = await fetch(apiUrl('/api/rooms'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ roomName: roomNameDraft || 'Living Room' }),
+        })
+        const cr = await crRes.json()
+        if (!crRes.ok || !cr.room) {
+          throw new Error(cr.error || 'Could not create room project')
+        }
+        targetRoomId = cr.room.id
+        setRoomProject(cr.room)
+        localStorage.setItem(LAST_ROOM_KEY, targetRoomId)
+      }
+
+      let firstAddedWall = null
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i]
+        setUploadProgress(`Uploading & analyzing wall ${i + 1} of ${files.length} (${file.name})…`)
+        const { dataUrl, width, height } = await readAndOptimizeImage(file)
+
+        const payload = {
+          wallName: file.name.replace(/\.[^/.]+$/, ''),
+          imageDataUrl: dataUrl,
+          width,
+          height,
+          analyzeWithAi: false,
+          walls: [
+            {
+              id: 'wall-1',
+              label: 'Main Wall',
+              selected: true,
+              polygon: [
+                { x: 0.08, y: 0.08 },
+                { x: 0.92, y: 0.08 },
+                { x: 0.92, y: 0.72 },
+                { x: 0.08, y: 0.72 },
+              ],
+            },
+          ],
+        }
+
+        const res = await fetch(apiUrl(`/api/rooms/${targetRoomId}/walls`), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ walls: [payload] }),
+        })
+        const data = await res.json()
+        if (!res.ok) {
+          throw new Error(data.error || `Failed to upload ${file.name}`)
+        }
+        if (data.usage) setUsageStats(data.usage)
+        if (data.room) {
+          setRoomProject(data.room)
+          setRoomNameDraft(data.room.roomName)
+        }
+        if (!firstAddedWall && data.addedWalls?.[0]) {
+          firstAddedWall = data.addedWalls[0]
+        }
+      }
+
+      if (firstAddedWall) {
+        loadRoomWallIntoEditor(firstAddedWall)
+      }
+      setStatusMessage(`Added ${files.length} wall(s) to "${roomNameDraft || 'Living Room'}".`)
+    } catch (err) {
+      setApiError(`Multi-wall upload failed: ${err.message}`)
+    } finally {
+      setUploadProgress('')
+      setIsBusy(false)
+    }
+  }
+
+  const executeBulkApply = async (targetIds, mat) => {
+    if (!roomProject || !mat || targetIds.length === 0) return
+    setPendingBulkAction(null)
+    setUndoStack((s) => [...s.slice(-19), JSON.stringify(roomProject)])
+    setRedoStack([])
+
+    try {
+      const res = await fetch(apiUrl(`/api/rooms/${roomProject.id}/bulk-apply`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roomId: roomProject.id, wallIds: targetIds, materialId: mat.id }),
+      })
+      const data = await res.json()
+      if (data.room) {
+        setRoomProject(data.room)
+        const nextPreviews = { ...roomPreviewMap }
+        for (const w of data.room.walls) {
+          if (targetIds.includes(w.id)) {
+            const url = await renderRoomWallPreview(w, mat)
+            if (url) nextPreviews[w.id] = url
+            if (w.id === activeRoomWallId) {
+              setDesignedImage(url)
+              setViewMode('compare')
+            }
+          }
+        }
+        setRoomPreviewMap(nextPreviews)
+        setStatusMessage(`Applied "${mat.name}" to ${targetIds.length} wall(s) (0 AI calls).`)
+      }
+    } catch (err) {
+      setApiError(`Bulk apply failed: ${err.message}`)
+    }
+  }
+
+  const handleBulkApply = async (scope) => {
+    const mat = pendingMaterial || selectedMaterial
+    if (!roomProject || !mat) return
+    const targetIds =
+      scope === 'all'
+        ? roomProject.walls.map((w) => w.id)
+        : selectedWallIds.length > 0
+          ? selectedWallIds
+          : activeRoomWallId
+            ? [activeRoomWallId]
+            : []
+
+    if (targetIds.length === 0) {
+      showTemporaryPolygonToast('Select at least one wall checkbox for bulk apply.')
+      return
+    }
+
+    const existingDesignsCount = roomProject.walls.filter(
+      (w) => targetIds.includes(w.id) && w.design?.materialId
+    ).length
+
+    if (targetIds.length > 1 && existingDesignsCount > 0) {
+      setPendingBulkAction({ targetIds, material: mat, existingDesignsCount })
+      return
+    }
+
+    await executeBulkApply(targetIds, mat)
+  }
+
+  const handleCopyDesignFromWall = async (sourceWallId) => {
+    if (!roomProject || !activeRoomWallId || !sourceWallId) return
+    const src = roomProject.walls.find((w) => w.id === sourceWallId)
+    if (!src) return
+    const patch = {
+      materialId: src.design.materialId,
+      gridRows: src.design.gridRows,
+      gridColumns: src.design.gridColumns,
+      groutGap: src.design.groutGap,
+      textureScale: src.design.textureScale,
+      textureRotation: src.design.textureRotation,
+      variation: src.design.variation,
+      designStatus: src.design.materialId ? 'designed' : 'draft',
+    }
+    await syncActiveWallToRoom(patch)
+    const activeWall = roomProject.walls.find((w) => w.id === activeRoomWallId)
+    if (activeWall) {
+      loadRoomWallIntoEditor({ ...activeWall, design: { ...activeWall.design, ...patch } })
+    }
+    setStatusMessage(`Copied design from "${src.wallName}" (0 AI calls).`)
+  }
+
+  const handleUndoRoom = () => {
+    if (undoStack.length === 0 || !roomProject) return
+    const prevJson = undoStack[undoStack.length - 1]
+    setUndoStack((s) => s.slice(0, -1))
+    setRedoStack((s) => [...s, JSON.stringify(roomProject)])
+    const restored = JSON.parse(prevJson)
+    setRoomProject(restored)
+    const active = restored.walls?.find((w) => w.id === activeRoomWallId) || restored.walls?.[0]
+    if (active) loadRoomWallIntoEditor(active)
+    setStatusMessage('Undid last wall design change.')
+  }
+
+  const handleRedoRoom = () => {
+    if (redoStack.length === 0 || !roomProject) return
+    const nextJson = redoStack[redoStack.length - 1]
+    setRedoStack((s) => s.slice(0, -1))
+    setUndoStack((s) => [...s, JSON.stringify(roomProject)])
+    const restored = JSON.parse(nextJson)
+    setRoomProject(restored)
+    const active = restored.walls?.find((w) => w.id === activeRoomWallId) || restored.walls?.[0]
+    if (active) loadRoomWallIntoEditor(active)
+    setStatusMessage('Redid wall design change.')
+  }
+
+  const handleResetCurrentWall = async () => {
+    if (!roomProject || !activeRoomWallId) {
+      setDesignedImage(null)
+      setViewMode('original')
+      return
+    }
+    await syncActiveWallToRoom({
+      materialId: null,
+      gridRows: 4,
+      gridColumns: 8,
+      groutGap: 3,
+      textureScale: 1,
+      textureRotation: 0,
+      designStatus: 'draft',
+    })
+    setRoomPreviewMap((prev) => {
+      const copy = { ...prev }
+      delete copy[activeRoomWallId]
+      return copy
+    })
+    setDesignedImage(null)
+    setViewMode('original')
+    setStatusMessage('Reset current wall to original photo.')
+  }
+
+  const handleResetAllWalls = async () => {
+    if (!roomProject) return
+    setUndoStack((s) => [...s.slice(-19), JSON.stringify(roomProject)])
+    setRedoStack([])
+    for (const w of roomProject.walls) {
+      await fetch(apiUrl(`/api/rooms/${roomProject.id}/walls/${w.id}`), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          design: { materialId: null, gridRows: 4, gridColumns: 8, groutGap: 3, designStatus: 'draft' },
+        }),
+      })
+    }
+    const refreshed = await fetch(apiUrl(`/api/rooms/${roomProject.id}`)).then((r) => r.json())
+    if (refreshed.room) setRoomProject(refreshed.room)
+    setRoomPreviewMap({})
+    setDesignedImage(null)
+    setViewMode('original')
+    setStatusMessage('Reset all walls in the room to original photographs.')
+  }
+
+  const handleDeleteRoomWall = async (wallId) => {
+    if (!roomProject) return
+    const res = await fetch(apiUrl(`/api/rooms/${roomProject.id}/walls/${wallId}`), {
+      method: 'DELETE',
+    })
+    const data = await res.json()
+    if (data.room) {
+      setRoomProject(data.room)
+      setSelectedWallIds((ids) => ids.filter((id) => id !== wallId))
+      if (wallId === activeRoomWallId && data.room.walls?.[0]) {
+        loadRoomWallIntoEditor(data.room.walls[0])
+      }
+    }
+  }
+
+  const handleSaveCompleteRoom = async () => {
+    if (!roomProject) return
+    const res = await fetch(apiUrl(`/api/rooms/${roomProject.id}/save`), { method: 'POST' })
+    const data = await res.json()
+    if (data.room) {
+      setRoomProject(data.room)
+      setStatusMessage(`Saved complete room "${data.room.roomName}" to database.`)
+    }
+  }
+
+  // 3D Room Cube: Select wall by 3D slot ('front' | 'left' | 'right' | 'back')
+  const handleSelectWallBySlot = (slot) => {
+    setActiveWallSlot(slot)
+    const found = roomProject?.walls?.find((w) => w.wallSlot === slot)
+    if (found) {
+      loadRoomWallIntoEditor(found)
+      setStatusMessage(`Selected ${slot.toUpperCase()} wall ("${found.wallName}") in 3D Room.`)
+    } else {
+      setStatusMessage(`Selected ${slot.toUpperCase()} wall slot. Upload or assign a photo below.`)
+    }
+  }
+
+  // 3D Room Cube: Upload & assign photo directly to a 3D wall slot
+  const handleAssignWallPhoto = async (slot, file) => {
+    if (!file) return
+    setIsBusy(true)
+    setApiError('')
+    try {
+      let targetRoomId = roomProject?.id
+      if (!targetRoomId) {
+        const cr = await fetch(apiUrl('/api/rooms'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ roomName: roomNameDraft || 'Living Room' }),
+        }).then((r) => r.json())
+        targetRoomId = cr.room.id
+        setRoomProject(cr.room)
+        localStorage.setItem(LAST_ROOM_KEY, targetRoomId)
+      }
+
+      const { dataUrl, width, height } = await readAndOptimizeImage(file)
+      const existingOnSlot = roomProject?.walls?.find((w) => w.wallSlot === slot)
+
+      if (existingOnSlot) {
+        const res = await fetch(apiUrl(`/api/rooms/${targetRoomId}/walls/${existingOnSlot.id}`), {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            originalImage: dataUrl,
+            wallName: file.name.replace(/\.[^/.]+$/, ''),
+            wallSlot: slot,
+          }),
+        })
+        const data = await res.json()
+        if (data.wall) {
+          const refreshed = await fetch(apiUrl(`/api/rooms/${targetRoomId}`)).then((r) => r.json())
+          if (refreshed.room) setRoomProject(refreshed.room)
+          loadRoomWallIntoEditor(data.wall)
+        }
+      } else {
+        const res = await fetch(apiUrl(`/api/rooms/${targetRoomId}/walls`), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            walls: [
+              {
+                wallName: file.name.replace(/\.[^/.]+$/, ''),
+                wallSlot: slot,
+                imageDataUrl: dataUrl,
+                width,
+                height,
+                analyzeWithAi: false,
+                walls: [
+                  {
+                    id: 'wall-1',
+                    label: `${slot} wall`,
+                    selected: true,
+                    polygon: [
+                      { x: 0.08, y: 0.08 },
+                      { x: 0.92, y: 0.08 },
+                      { x: 0.92, y: 0.72 },
+                      { x: 0.08, y: 0.72 },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+        })
+        const data = await res.json()
+        if (data.usage) setUsageStats(data.usage)
+        if (data.room) setRoomProject(data.room)
+        if (data.addedWalls?.[0]) loadRoomWallIntoEditor(data.addedWalls[0])
+      }
+      setActiveWallSlot(slot)
+      setStatusMessage(`Assigned "${file.name}" to ${slot.toUpperCase()} wall.`)
+    } catch (err) {
+      setApiError(`Failed to assign wall photo: ${err.message}`)
+    } finally {
+      setIsBusy(false)
+    }
+  }
+
+  // 3D Room Cube: Reassign an existing wall to a 3D slot
+  const handleReassignSlot = async (wallId, slot) => {
+    if (!roomProject) return
+    const res = await fetch(apiUrl(`/api/rooms/${roomProject.id}/walls/${wallId}`), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ wallSlot: slot }),
+    })
+    if (res.ok) {
+      const refreshed = await fetch(apiUrl(`/api/rooms/${roomProject.id}`)).then((r) => r.json())
+      if (refreshed.room) setRoomProject(refreshed.room)
+      setActiveWallSlot(slot)
+      setStatusMessage(`Assigned wall to ${slot.toUpperCase()} 3D surface.`)
+    }
+  }
+
+  const handleRoomDimensionsChange = async (dims) => {
+    if (!roomProject) return
+    setRoomProject((prev) => (prev ? { ...prev, ...dims } : prev))
+    await fetch(apiUrl(`/api/rooms/${roomProject.id}`), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(dims),
+    })
+  }
+
+  // Phase 4: Explicit Per-Wall AI Scan (uses hash cache; only calls Gemini once per new photo)
+  const handleScanActiveWallWithAi = async (forceReanalyze = false) => {
+    if (!roomProject || !activeRoomWallId) {
+      await runRoomAnalysis(loadedImageRef.current, forceReanalyze)
+      return
+    }
+    if (inFlightWallScansRef.current.has(activeRoomWallId)) {
+      return
+    }
+    const activeWallObj = roomProject.walls?.find((w) => w.id === activeRoomWallId)
+    if (
+      !forceReanalyze &&
+      activeWallObj &&
+      (activeWallObj.scanStatus === 'scanned' || activeWallObj.scanStatus === 'cached') &&
+      activeWallObj.scan
+    ) {
+      loadRoomWallIntoEditor(activeWallObj)
+      setStatusMessage(
+        `Reused saved wall scan (0 new AI calls). Detected ${activeWallObj.exclusions?.length || 0} object(s).`
+      )
+      return
+    }
+
+    inFlightWallScansRef.current.add(activeRoomWallId)
+    setScanningWallId(activeRoomWallId)
+    setIsBusy(true)
+    setApiError('')
+    setCurrentStage(2)
+    setStatusMessage('Scanning active wall for boundaries, perspective, AC, windows, and furniture…')
+    try {
+      if (scanAbortControllerRef.current) {
+        scanAbortControllerRef.current.abort()
+      }
+      const controller = new AbortController()
+      scanAbortControllerRef.current = controller
+      setCurrentStage(3)
+      const res = await fetch(
+        apiUrl(`/api/rooms/${roomProject.id}/walls/${activeRoomWallId}/scan`),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            forceReanalyze,
+            width: originalImage.naturalWidth,
+            height: originalImage.naturalHeight,
+          }),
+        }
+      )
+      const data = await res.json()
+      if (data.usage) setUsageStats(data.usage)
+      if (data.quotaState) setQuotaExhausted(Boolean(data.quotaState.dailyQuotaExhausted))
+      if (data.classification === 'daily_quota_exhausted') setQuotaExhausted(true)
+      if (!res.ok) {
+        if (data.wall) {
+          setRoomProject((prev) =>
+            prev
+              ? { ...prev, walls: prev.walls.map((w) => (w.id === activeRoomWallId ? data.wall : w)) }
+              : prev
+          )
+        }
+        setApiError(
+          data.userMessage ||
+            'AI wall scan could not complete. Click "Edit Wall Boundary" to adjust corners manually.'
+        )
+        setAdminDiagnostic(data.diagnostic || `Scan HTTP ${res.status}: ${data.error || 'Failed'}`)
+        setCurrentStage(0)
+        return
+      }
+      if (data.wall) {
+        setRoomProject((prev) =>
+          prev
+            ? { ...prev, walls: prev.walls.map((w) => (w.id === activeRoomWallId ? data.wall : w)) }
+            : prev
+        )
+        loadRoomWallIntoEditor(data.wall)
+      }
+      setCurrentStage(7)
+      setStatusMessage(
+        data.cached
+          ? `Reused cached wall scan (0 new AI calls). Detected ${data.wall?.exclusions?.length || 0} object(s).`
+          : `AI Wall Scan complete (${data.model}): detected ${data.wall?.walls?.length || 1} wall(s) & ${data.wall?.exclusions?.length || 0} object(s).`
+      )
+    } catch (err) {
+      if (err?.name === 'AbortError') return
+      setApiError(`Wall scan failed: ${err.message}`)
+      setCurrentStage(0)
+    } finally {
+      inFlightWallScansRef.current.delete(activeRoomWallId)
+      setScanningWallId(null)
+      setIsBusy(false)
+    }
+  }
+
+  // Phase 4: Upload Your Own Wall Design (separate from Upload Wall Photo)
+  const handleCustomDesignFileSelect = async (file) => {
+    if (!file) return
+    const validTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp']
+    if (!validTypes.includes(file.type)) {
+      setApiError('Please upload a JPG, JPEG, PNG, or WEBP design image.')
+      return
+    }
+    const { dataUrl } = await readAndOptimizeImage(file)
+    setCustomDesignDraft({
+      rawUrl: dataUrl,
+      name: file.name.replace(/\.[^/.]+$/, ''),
+      materialType: 'Custom Marble / Tile',
+      cropZoom: 1,
+    })
+  }
+
+  const handleSaveAndApplyCustomDesign = async () => {
+    if (!customDesignDraft) return
+    setIsBusy(true)
+    setApiError('')
+    try {
+      let targetRoomId = roomProject?.id
+      if (!targetRoomId) {
+        const cr = await fetch(apiUrl('/api/rooms'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ roomName: roomNameDraft || 'Living Room' }),
+        }).then((r) => r.json())
+        targetRoomId = cr.room.id
+        setRoomProject(cr.room)
+        localStorage.setItem(LAST_ROOM_KEY, targetRoomId)
+      }
+
+      // Render cropped/zoomed reference image on canvas
+      const img = await loadImageElement(customDesignDraft.rawUrl)
+      const c = document.createElement('canvas')
+      c.width = 640
+      c.height = 480
+      const ctx = c.getContext('2d')
+      const z = Math.max(1, customDesignDraft.cropZoom || 1)
+      const sw = (img.naturalWidth || 640) / z
+      const sh = (img.naturalHeight || 480) / z
+      const sx = ((img.naturalWidth || 640) - sw) / 2
+      const sy = ((img.naturalHeight || 480) - sh) / 2
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, 640, 480)
+      const croppedUrl = c.toDataURL('image/jpeg', 0.9)
+
+      const res = await fetch(apiUrl(`/api/rooms/${targetRoomId}/custom-materials`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: customDesignDraft.name,
+          materialType: customDesignDraft.materialType,
+          referenceImage: croppedUrl,
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || 'Failed to save custom design')
+
+      await loadImageElement(data.material.referenceImage)
+      setCustomMaterials(data.customMaterials || [])
+      setCustomDesignDraft(null)
+      handleSelectMaterialThumbnail(data.material)
+      setStatusMessage(`Uploaded & applied custom design "${data.material.name}" (0 AI calls).`)
+    } catch (err) {
+      setApiError(`Custom design upload failed: ${err.message}`)
+    } finally {
+      setIsBusy(false)
+    }
+  }
+
+  // Click any material thumbnail -> apply locally in <50ms (ZERO Gemini calls)
+  const handleSelectMaterialThumbnail = async (mat) => {
+    if (mat?.isCustom && mat?.referenceImage) {
+      await loadImageElement(mat.referenceImage)
+    }
+    setPendingMaterial(mat)
+    onSelectMaterial(mat)
+    const hasSelectedWall = walls.some((w) => w.selected && w.polygon?.length >= 3)
+    if (!hasSelectedWall) {
+      setDesignedImage(null)
+      setResultMode(null)
+      setStatusMessage(
+        `Selected "${mat.name}". Upload a wall photo and run AI wall analysis to preview it on your wall.`
+      )
+    } else {
+      applyMaterialLocally(mat, walls, exclusions, activeVariation, {
+        ...gridConfig,
+        cols: effectiveCols,
+        rows: effectiveRows,
+      })
+    }
+    if (roomProject && activeRoomWallId) {
+      syncActiveWallToRoom({ materialId: mat.id, designStatus: hasSelectedWall ? 'designed' : 'draft' })
+    }
+  }
+
+  // Optional Phase 8: Explicit Photorealistic AI Render (separate from normal selection)
+  const handleOptionalAiRender = async () => {
+    const mat = pendingMaterial || selectedMaterial
+    if (!mat || !loadedImageRef.current) return
+    const selectedWalls = walls.filter((w) => w.selected && w.polygon?.length >= 3)
+    if (selectedWalls.length === 0) {
+      setApiError('Please trace or select a wall polygon first.')
+      setDrawMode('wall-poly')
+      return
+    }
+
+    setIsBusy(true)
+    setApiError('')
+    setCurrentStage(5)
+    setStatusMessage(`Requesting optional photorealistic AI render (${aiModel})…`)
+
+    try {
+      const { dataUrl: imageDataUrl, width, height } = imageElementToPngDataUrl(
+        loadedImageRef.current,
+        1024
+      )
+      const maskDataUrl = buildWallEditMaskDataUrl({
+        width,
+        height,
+        wallPolygons: selectedWalls.map((w) => w.polygon),
+        exclusions,
+      })
+      const materialRefDataUrl = getMaterialPreviewDataUrl(mat)
+
+      const res = await fetch(apiUrl('/api/wall/generate'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId,
+          roomId: roomProject?.id,
+          wallId: activeRoomWallId,
+          materialId: mat.id,
+          customMaterialName: mat.isCustom ? mat.name : undefined,
+          customMaterialType: mat.isCustom ? mat.materialType : undefined,
+          imageDataUrl,
+          maskDataUrl,
+          materialRefDataUrl,
+          variation: activeVariation.id,
+          model: aiModel,
+          wallLabel: selectedWalls.map((w) => w.label).join(', '),
+          exclusionsSummary: exclusions.map((e) => e.label || e.type).join(', '),
+        }),
+      })
+      const data = await res.json()
+      if (data.usage) setUsageStats(data.usage)
+      if (data.projectId) setProjectId(data.projectId)
+
+      if (!res.ok || data.mode !== 'ai' || !data.imageDataUrl) {
+        setApiError(
+          data.userMessage ||
+            `Optional AI render unavailable (${data.classification || res.status}). Local preview remains active.`
+        )
+        setAdminDiagnostic(
+          data.diagnostic || `Gemini ${aiModel} HTTP ${res.status}: ${data.error || 'Failed'}`
+        )
+        setCurrentStage(0)
+        return
+      }
+
+      setDesignedImage(data.imageDataUrl)
+      setResultMode('ai')
+      setViewMode('compare')
+      setCurrentStage(7)
+      setStatusMessage(`Photorealistic AI Result ready (${data.model}).`)
+    } catch (err) {
+      setApiError(`Optional AI render failed: ${err.message}. Local preview remains active.`)
+      setAdminDiagnostic(`Network error: ${err.message}`)
+      setCurrentStage(0)
+    } finally {
+      setIsBusy(false)
+    }
+  }
+
+  // Phase 5 & 6: Save ONLY the final chosen design to SQLite
+  const handleSaveFinalDesign = async () => {
+    const mat = pendingMaterial || selectedMaterial
+    if (!mat || !designedImage) {
+      setApiError('Select a material to preview before saving the final design.')
+      return
+    }
+    setIsBusy(true)
+    setCurrentStage(6)
+    try {
+      const origPng = loadedImageRef.current
+        ? imageElementToPngDataUrl(loadedImageRef.current, 1024).dataUrl
+        : originalImage.url
+      const res = await fetch(apiUrl('/api/wall/save-design'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId,
+          materialId: mat.id,
+          finalSavedImage: designedImage,
+          originalImage: origPng,
+          roomLabel: originalImage.name,
+          provider: resultMode === 'ai' ? 'gemini' : 'local-canvas',
+          modelName: resultMode === 'ai' ? aiModel : 'perspective-mapper',
+          variation: activeVariation.id,
+        }),
+      })
+      const data = await res.json()
+      if (data.projectId) {
+        setProjectId(data.projectId)
+        localStorage.setItem(LAST_PROJECT_KEY, data.projectId)
+      }
+      setCurrentStage(7)
+      setStatusMessage(`Final design "${mat.name}" saved to database (Project ${data.projectId}).`)
+    } catch (err) {
+      setApiError(`Failed to save design: ${err.message}`)
+    } finally {
+      setIsBusy(false)
+    }
+  }
+
+  // Polygon & Exclusion handlers
+  const getNormalizedPoint = (e) => {
+    const rect = stageRef.current.getBoundingClientRect()
+    return {
+      x: Number(Math.min(0.99, Math.max(0.01, (e.clientX - rect.left) / rect.width)).toFixed(4)),
+      y: Number(Math.min(0.99, Math.max(0.01, (e.clientY - rect.top) / rect.height)).toFixed(4)),
+    }
+  }
+
+  const handleStagePointerDown = (e) => {
+    if (!stageRef.current) return
+    if (drawMode === 'wall-poly') {
+      setDraftPoints((prev) => [...prev, getNormalizedPoint(e)])
+    } else if (drawMode === 'exclusion-box') {
+      setExclStart(getNormalizedPoint(e))
+    }
+  }
+
+  const handleStagePointerMove = (e) => {
+    if (!stageRef.current || !draggingVertex) return
+    const pt = getNormalizedPoint(e)
+    setWalls((prev) =>
+      prev.map((w, wIdx) =>
+        wIdx === draggingVertex.wallIdx
+          ? { ...w, polygon: w.polygon.map((p, pIdx) => (pIdx === draggingVertex.ptIdx ? pt : p)) }
+          : w
+      )
+    )
+  }
+
+  const handleStagePointerUp = (e) => {
+    if (draggingVertex) {
+      setDraggingVertex(null)
+      if (pendingMaterial) applyMaterialLocally(pendingMaterial)
+    }
+    if (drawMode === 'exclusion-box' && exclStart && stageRef.current) {
+      const end = getNormalizedPoint(e)
+      const minX = Math.min(exclStart.x, end.x)
+      const minY = Math.min(exclStart.y, end.y)
+      const maxX = Math.max(exclStart.x, end.x)
+      const maxY = Math.max(exclStart.y, end.y)
+      if (maxX - minX > 0.02 && maxY - minY > 0.02) {
+        const nextExcl = [
+          ...exclusions,
+          {
+            id: `excl-manual-${Date.now()}`,
+            type: 'manual',
+            label: `Protected Object ${exclusions.length + 1}`,
+            polygon: [
+              { x: minX, y: minY },
+              { x: maxX, y: minY },
+              { x: maxX, y: maxY },
+              { x: minX, y: maxY },
+            ],
+          },
+        ]
+        setExclusions(nextExcl)
+        if (pendingMaterial) applyMaterialLocally(pendingMaterial, walls, nextExcl)
+      }
+      setExclStart(null)
+      setDrawMode('none')
+    }
+  }
+
+  const showTemporaryPolygonToast = (msg) => {
+    setPolygonToast(msg)
+    setTimeout(() => {
+      setPolygonToast((curr) => (curr === msg ? '' : curr))
+    }, 2500)
+  }
+
+  const handleInsertCornerAtMidpoint = (wallIdx, edgeIdx) => {
+    setWalls((prev) => {
+      const next = prev.map((w, idx) => {
+        if (idx !== wallIdx || !Array.isArray(w.polygon) || w.polygon.length < 3) return w
+        const p1 = w.polygon[edgeIdx]
+        const p2 = w.polygon[(edgeIdx + 1) % w.polygon.length]
+        const mid = {
+          x: Number(((p1.x + p2.x) / 2).toFixed(4)),
+          y: Number(((p1.y + p2.y) / 2).toFixed(4)),
+        }
+        const poly = [...w.polygon]
+        poly.splice(edgeIdx + 1, 0, mid)
+        return { ...w, polygon: poly }
+      })
+      if (pendingMaterial) applyMaterialLocally(pendingMaterial, next, exclusions)
+      return next
+    })
+  }
+
+  const handleRemoveCornerPoint = (wallIdx, ptIdx) => {
+    const targetWall = walls[wallIdx]
+    if (!targetWall || !Array.isArray(targetWall.polygon) || targetWall.polygon.length <= 3) {
+      showTemporaryPolygonToast('A wall polygon requires at least 3 corners.')
+      return
+    }
+    setWalls((prev) => {
+      const next = prev.map((w, idx) =>
+        idx === wallIdx ? { ...w, polygon: w.polygon.filter((_, i) => i !== ptIdx) } : w
+      )
+      if (pendingMaterial) applyMaterialLocally(pendingMaterial, next, exclusions)
+      return next
+    })
+  }
+
+  const handleResetWallToAiScan = () => {
+    const activeWallObj = roomProject?.walls?.find((w) => w.id === activeRoomWallId)
+    const sourceScan = activeWallObj?.scan || roomAnalysis
+    if (!sourceScan || !Array.isArray(sourceScan.walls) || sourceScan.walls.length === 0) {
+      showTemporaryPolygonToast('No saved AI scan boundaries available to reset to.')
+      return
+    }
+    const restoredWalls = sourceScan.walls.map((w, i) => ({ ...w, selected: i === 0 }))
+    const restoredExclusions = Array.isArray(sourceScan.exclusions) ? sourceScan.exclusions : []
+    setWalls(restoredWalls)
+    setExclusions(restoredExclusions)
+    if (pendingMaterial) applyMaterialLocally(pendingMaterial, restoredWalls, restoredExclusions)
+    setStatusMessage('Restored original AI-detected boundaries (0 AI calls).')
+  }
+
+  const handleSaveWallBoundaries = async () => {
+    let maskDataUrl = null
+    if (loadedImageRef.current) {
+      const { width, height } = imageElementToPngDataUrl(loadedImageRef.current, 1024)
+      maskDataUrl = buildWallEditMaskDataUrl({
+        width,
+        height,
+        wallPolygons: walls.filter((w) => w.selected).map((w) => w.polygon),
+        exclusions,
+      })
+    }
+    if (roomProject && activeRoomWallId) {
+      const res = await fetch(apiUrl(`/api/rooms/${roomProject.id}/walls/${activeRoomWallId}`), {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          walls,
+          exclusions,
+          ...(maskDataUrl ? { segmentationMask: maskDataUrl } : {}),
+        }),
+      })
+      if (res.ok) {
+        const data = await res.json()
+        if (data.wall) {
+          setRoomProject((prev) =>
+            prev
+              ? { ...prev, walls: prev.walls.map((w) => (w.id === activeRoomWallId ? data.wall : w)) }
+              : prev
+          )
+        }
+        setStatusMessage('Corrected wall boundaries & local polygon mask saved.')
+      }
+      return
+    }
+    if (loadedImageRef.current) {
+      const { dataUrl } = imageElementToPngDataUrl(loadedImageRef.current, 1024)
+      await fetch(apiUrl('/api/wall/segment'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectId,
+          walls,
+          exclusions,
+          segmentationMask: maskDataUrl,
+          originalImage: dataUrl,
+          roomLabel: originalImage.name,
+        }),
+      })
+      setStatusMessage('Corrected wall boundaries & local polygon mask saved.')
+    }
+  }
+
+  const finishWallPolygon = async () => {
+    if (draftPoints.length < 3) {
+      showTemporaryPolygonToast('Add at least 3 points to confirm the wall polygon.')
+      return
+    }
+    const updatedWalls = [
+      ...walls.map((w) => ({ ...w, selected: false })),
+      { id: `wall-${walls.length + 1}`, label: `Wall ${walls.length + 1}`, selected: true, polygon: draftPoints },
+    ]
+    setWalls(updatedWalls)
+    setDraftPoints([])
+    setDrawMode('none')
+    setPolygonToast('')
+    if (pendingMaterial) {
+      applyMaterialLocally(pendingMaterial, updatedWalls, exclusions, activeVariation, {
+        ...gridConfig,
+        cols: effectiveCols,
+        rows: effectiveRows,
+      })
+    }
+
+    try {
+      if (loadedImageRef.current) {
+        const { dataUrl, width, height } = imageElementToPngDataUrl(loadedImageRef.current, 1024)
+        const maskDataUrl = buildWallEditMaskDataUrl({
+          width,
+          height,
+          wallPolygons: updatedWalls.filter((w) => w.selected).map((w) => w.polygon),
+          exclusions,
+        })
+        if (roomProject && activeRoomWallId) {
+          const patchRes = await fetch(
+            apiUrl(`/api/rooms/${roomProject.id}/walls/${activeRoomWallId}`),
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                walls: updatedWalls,
+                exclusions,
+                segmentationMask: maskDataUrl,
+                ...(pendingMaterial ? { materialId: pendingMaterial.id, designStatus: 'designed' } : {}),
+              }),
+            }
+          )
+          if (patchRes.ok) {
+            const patchData = await patchRes.json()
+            if (patchData.wall) {
+              setRoomProject((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      walls: prev.walls.map((w) => (w.id === activeRoomWallId ? patchData.wall : w)),
+                    }
+                  : prev
+              )
+            }
+          }
+          setStatusMessage('Manual wall boundary & local polygon mask saved to room wall.')
+        } else {
+          const res = await fetch(apiUrl('/api/wall/segment'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              projectId,
+              walls: updatedWalls,
+              exclusions,
+              segmentationMask: maskDataUrl,
+              originalImage: dataUrl,
+              roomLabel: originalImage.name,
+            }),
+          })
+          const segData = await res.json()
+          if (segData.projectId) {
+            setProjectId(segData.projectId)
+            localStorage.setItem(LAST_PROJECT_KEY, segData.projectId)
+          }
+          setStatusMessage('Manual wall boundary & local polygon mask saved.')
+        }
+      }
+    } catch {
+      // Non-blocking persistence
+    }
+  }
+
+  const handleDownload = () => {
+    const href = viewMode === 'original' ? originalImage.url : designedImage || originalImage.url
+    const link = document.createElement('a')
+    link.href = href
+    const slug = selectedMaterial && viewMode !== 'original' ? selectedMaterial.id : 'original-wall'
+    link.download = `atelier-wall-${slug}.png`
+    link.click()
+  }
+
+  // Category & Filter logic (ZERO AI calls)
+  const categoryMaterials = useMemo(
+    () =>
+      studioCategory === 'all'
+        ? [...customMaterials, ...materials]
+        : materials.filter((m) => m.categoryId === studioCategory),
+    [customMaterials, materials, studioCategory]
+  )
+  const colorOptions = useMemo(
+    () => [...new Set(categoryMaterials.map((m) => m.color))].sort(),
+    [categoryMaterials]
+  )
+  const textureOptions = useMemo(
+    () => [...new Set(categoryMaterials.map((m) => m.textureType))].sort(),
+    [categoryMaterials]
+  )
+  const finishOptions = useMemo(
+    () => [...new Set(categoryMaterials.map((m) => m.finishType))].sort(),
+    [categoryMaterials]
+  )
+  const rightSidebarMaterials = useMemo(
+    () =>
+      categoryMaterials.filter((m) => {
+        if (colorFilter !== 'all' && m.color !== colorFilter) return false
+        if (textureFilter !== 'all' && m.textureType !== textureFilter) return false
+        if (finishFilter !== 'all' && m.finishType !== finishFilter) return false
+        return true
+      }),
+    [categoryMaterials, colorFilter, textureFilter, finishFilter]
+  )
+
+  const handleSelectCategory = (catId) => {
+    setStudioCategory(catId)
+    setColorFilter('all')
+    setTextureFilter('all')
+    setFinishFilter('all')
+  }
+
+  const isFavorite = pendingMaterial && favorites.includes(pendingMaterial.id)
+  const aspectRatioStyle = {
+    aspectRatio: `${originalImage.naturalWidth || 16} / ${originalImage.naturalHeight || 10}`,
+  }
+
+  return (
+    <section id="studio" className="mx-auto max-w-[1440px] px-4 py-14 sm:px-6 lg:px-8">
+      {/* Header */}
+      <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-end">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-[0.22em] text-[#B68F5E]">
+            One-Time AI Analysis · Unlimited Local Material Previews
+          </p>
+          <h2 className="font-display mt-2 text-3xl font-semibold text-[#1C1B19] sm:text-4xl">
+            AI Smart Wall Studio
+          </h2>
+        </div>
+      </div>
+
+      {/* 7-Stage Pipeline Progress */}
+      {(isBusy || currentStage > 0) && (
+        <div className="mt-5 rounded-2xl border border-[#E5DDD0] bg-white p-3.5">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+            {PIPELINE_STAGES.map((st) => {
+              const done = currentStage > st.id || currentStage === 7
+              const active = isBusy && currentStage === st.id
+              return (
+                <div
+                  key={st.id}
+                  className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium ${
+                    done
+                      ? 'border-[#B68F5E]/40 bg-[#FAF6EF] text-[#1C1B19]'
+                      : active
+                        ? 'border-[#1C1B19] bg-[#1C1B19] text-white'
+                        : 'border-[#EFE8DC] bg-[#FAF8F5] text-[#9A9286]'
+                  }`}
+                >
+                  {done ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#B68F5E]" />
+                  ) : active ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#C6A77D]" />
+                  ) : (
+                    <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-current text-[10px]">
+                      {st.id}
+                    </span>
+                  )}
+                  <span className="truncate">{st.label}</span>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {apiError && (
+        <div className="mt-4 flex items-start gap-3 rounded-2xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950">
+          <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
+          <p className="flex-1 font-medium">{apiError}</p>
+          <button
+            type="button"
+            onClick={() => setApiError('')}
+            className="rounded-lg p-1 text-amber-800 hover:bg-amber-100"
+            aria-label="Dismiss notice"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* PHASE 3: TOP SECTION — Horizontal Material Category Tabs */}
+      <div className="mt-5 flex flex-wrap items-center gap-2 rounded-2xl border border-[#E5DDD0] bg-white p-2.5">
+        <button
+          type="button"
+          onClick={() => handleSelectCategory('all')}
+          className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
+            studioCategory === 'all'
+              ? 'bg-[#1C1B19] text-white'
+              : 'bg-[#FAF8F5] text-[#4A4640] hover:bg-[#F2ECE3]'
+          }`}
+        >
+          All ({materials.length})
+        </button>
+        {categories.map((cat) => {
+          const active = studioCategory === cat.id
+          const count = materials.filter((m) => m.categoryId === cat.id).length
+          return (
+            <button
+              key={cat.id}
+              type="button"
+              onClick={() => handleSelectCategory(cat.id)}
+              className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
+                active
+                  ? 'bg-[#1C1B19] text-white'
+                  : 'bg-[#FAF8F5] text-[#4A4640] hover:bg-[#F2ECE3]'
+              }`}
+            >
+              {CATEGORY_SHORT_LABELS[cat.id] || cat.name} ({count})
+            </button>
+          )
+        })}
+      </div>
+
+      {/* SINGLE WALL DESIGN WORKSPACE */}
+      <div className="mt-5 grid gap-5 lg:grid-cols-12">
+        {/* LEFT MAIN AREA */}
+        <div className="lg:col-span-7 flex flex-col gap-3.5">
+          
+          {/* Upload, Analysis, Polygon & Zoom Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#E5DDD0] bg-white px-3.5 py-2.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                className="hidden"
+                onChange={(e) => {
+                  handleFile(e.target.files?.[0])
+                  e.target.value = ''
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#1C1B19] px-3 py-2 text-xs font-semibold text-white hover:bg-[#33302C]"
+              >
+                <Upload className="h-3.5 w-3.5 text-[#C6A77D]" />
+                {originalImage.isCustom ? 'Replace Photo' : 'Upload Photo'}
+              </button>
+
+              {originalImage.isCustom && (
+                <button
+                  type="button"
+                  onClick={handleRemoveImage}
+                  className="rounded-xl border border-[#E5DDD0] p-2 text-[#68635B] hover:bg-[#FAF8F5]"
+                  title="Remove uploaded photo"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={isBusy || Boolean(scanningWallId)}
+                onClick={() => runRoomAnalysis(loadedImageRef.current, false)}
+                className="inline-flex items-center gap-1 rounded-xl border border-[#E5DDD0] bg-[#FAF8F5] px-2.5 py-2 text-xs font-semibold text-[#1C1B19] hover:border-[#B68F5E] disabled:opacity-50"
+                title="Run one-time AI wall analysis (reuses cached result if unchanged)"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isBusy ? 'animate-spin' : ''}`} />
+                {scanningWallId ? 'Scanning…' : 'Analyze Wall'}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))))}
+                aria-label="Zoom out"
+                className="rounded-lg border border-[#E5DDD0] p-1.5 text-[#4A4640]"
+              >
+                <ZoomOut className="h-3.5 w-3.5" />
+              </button>
+              <span className="min-w-[36px] text-center text-[11px] font-semibold">
+                {Math.round(zoom * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={() => setZoom((z) => Math.min(2, Number((z + 0.15).toFixed(2))))}
+                aria-label="Zoom in"
+                className="rounded-lg border border-[#E5DDD0] p-1.5 text-[#4A4640]"
+              >
+                <ZoomIn className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoom(1)}
+                className="rounded-lg border border-[#E5DDD0] px-2 py-1 text-[11px] font-medium"
+              >
+                Fit
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setZoom(1)
+                  setViewMode('original')
+                  setDrawMode('none')
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#E5DDD0] px-2 py-1 text-[11px] font-medium"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset
+              </button>
+              <button
+                type="button"
+                onClick={() => setFullscreen(true)}
+                aria-label="Fullscreen preview"
+                className="rounded-lg border border-[#E5DDD0] p-1.5 text-[#4A4640]"
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* View Mode Toggle + Mask Toggle */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <div className="inline-flex rounded-xl border border-[#E5DDD0] bg-white p-1">
+              <button
+                type="button"
+                onClick={() => setViewMode('original')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                  viewMode === 'original' ? 'bg-[#1C1B19] text-white' : 'text-[#5D574F]'
+                }`}
+              >
+                Original
+              </button>
+              <button
+                type="button"
+                disabled={!designedImage}
+                onClick={() => setViewMode('compare')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40 ${
+                  viewMode === 'compare' && designedImage ? 'bg-[#1C1B19] text-white' : 'text-[#5D574F]'
+                }`}
+              >
+                Before / After Slider
+              </button>
+              <button
+                type="button"
+                disabled={!designedImage}
+                onClick={() => setViewMode('designed')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40 ${
+                  viewMode === 'designed' && designedImage ? 'bg-[#1C1B19] text-white' : 'text-[#5D574F]'
+                }`}
+              >
+                Designed
+              </button>
+            </div>
+
+            <div className="flex items-center gap-3 text-xs">
+              <button
+                type="button"
+                onClick={() => setShowMaskOverlay((s) => !s)}
+                className="inline-flex items-center gap-1 font-medium text-[#B68F5E]"
+              >
+                <Eye className="h-3.5 w-3.5" />
+                {showMaskOverlay ? 'Hide Wall Mask' : 'Show Wall Mask'}
+              </button>
+              <span className="text-[#6E675E]">Walls: {walls.length}</span>
+            </div>
+          </div>
+
+          {/* Preview Stage */}
+          <div
+            onDragOver={(e) => {
+              e.preventDefault()
+              setIsDraggingFile(true)
+            }}
+            onDragLeave={() => setIsDraggingFile(false)}
+            onDrop={(e) => {
+              e.preventDefault()
+              setIsDraggingFile(false)
+              handleFile(e.dataTransfer.files?.[0])
+            }}
+            className={`relative flex min-h-[360px] items-center justify-center overflow-auto rounded-3xl border bg-[#EAE3D8] p-3 shadow-lg sm:min-h-[450px] ${
+              isDraggingFile ? 'border-[#B68F5E] ring-4 ring-[#B68F5E]/25' : 'border-[#DFD7CA]'
+            }`}
+          >
+            <div
+              ref={stageRef}
+              onPointerDown={handleStagePointerDown}
+              onPointerMove={handleStagePointerMove}
+              onPointerUp={handleStagePointerUp}
+              style={{
+                transform: `scale(${zoom})`,
+                transformOrigin: 'center center',
+              }}
+              className={`relative inline-block max-w-full overflow-hidden rounded-2xl bg-[#DCD4C8] transition-transform duration-200 select-none ${
+                drawMode !== 'none' ? 'cursor-crosshair' : ''
+              }`}
+            >
+              <img
+                src={viewMode === 'original' || !designedImage ? originalImage.url : designedImage}
+                alt={viewMode === 'original' ? 'Original Wall' : 'Designed Wall'}
+                className="block max-h-[520px] h-auto w-auto max-w-full"
+                draggable={false}
+              />
+
+              {drawMode === 'none' && viewMode === 'compare' && designedImage && (
+                <>
+                  <div
+                    className="absolute inset-0 overflow-hidden"
+                    style={{ clipPath: `inset(0 ${100 - sliderPos}% 0 0)` }}
+                  >
+                    <img
+                      src={originalImage.url}
+                      alt="Original Wall"
+                      className="h-full w-full object-cover"
+                      draggable={false}
+                    />
+                  </div>
+                  <div
+                    className="pointer-events-none absolute inset-y-0 w-0.5 bg-white shadow"
+                    style={{ left: `${sliderPos}%` }}
+                  >
+                    <div className="absolute top-1/2 left-1/2 flex h-10 w-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-[#DFD7CA] bg-white text-[#1C1B19] shadow-xl">
+                      <SlidersHorizontal className="h-4 w-4" />
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={sliderPos}
+                    onChange={(e) => setSliderPos(Number(e.target.value))}
+                    aria-label="Before and after comparison slider"
+                    className="absolute inset-0 z-10 h-full w-full cursor-ew-resize opacity-0"
+                  />
+                </>
+              )}
+
+              {(showMaskOverlay || drawMode !== 'none' || (gridConfig.showGrid && gridConfig.showGridLines)) && (
+                <svg
+                  viewBox="0 0 100 100"
+                  preserveAspectRatio="none"
+                  className="pointer-events-none absolute inset-0 z-20 h-full w-full"
+                >
+                  <defs>
+                    <mask id="wall-grid-mask">
+                      <rect x="0" y="0" width="100" height="100" fill="black" />
+                      {walls.map((w) =>
+                        w.selected && w.polygon?.length >= 3 ? (
+                          <polygon
+                            key={`mask-${w.id}`}
+                            points={w.polygon.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
+                            fill="white"
+                          />
+                        ) : null
+                      )}
+                      {exclusions.map((ex) =>
+                        ex.polygon?.length >= 3 ? (
+                          <polygon
+                            key={`mask-ex-${ex.id}`}
+                            points={ex.polygon.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
+                            fill="black"
+                          />
+                        ) : null
+                      )}
+                    </mask>
+                  </defs>
+
+                  {/* Perspective-aware grid lines clipped strictly to selected wall minus exclusions */}
+                  {gridConfig.showGrid && gridConfig.showGridLines && (
+                    <g mask="url(#wall-grid-mask)">
+                      {walls.map((w) => {
+                        if (!w.selected || !w.polygon || w.polygon.length < 3) return null
+                        const quad = orderQuadCorners(w.polygon)
+                        const lines = computePerspectiveGridLines({
+                          quad,
+                          cols: effectiveCols,
+                          rows: effectiveRows,
+                          pattern: gridConfig.tilePattern,
+                        })
+                        return (
+                          <g key={`grid-${w.id}`}>
+                            {[...lines.vertical, ...lines.horizontal].map((ln, idx) => (
+                              <line
+                                key={idx}
+                                x1={ln.start.x * 100}
+                                y1={ln.start.y * 100}
+                                x2={ln.end.x * 100}
+                                y2={ln.end.y * 100}
+                                stroke="rgba(255, 255, 255, 0.72)"
+                                strokeWidth={Math.max(0.18, gridConfig.groutMm * 0.08)}
+                              />
+                            ))}
+                          </g>
+                        )
+                      })}
+                    </g>
+                  )}
+
+                  {(showMaskOverlay || drawMode !== 'none') &&
+                    walls.map((w) =>
+                      w.polygon?.length >= 3 ? (
+                        <polygon
+                          key={w.id}
+                          points={w.polygon.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
+                          fill={w.selected ? 'rgba(182, 143, 94, 0.12)' : 'rgba(120,120,120,0.08)'}
+                          stroke={w.selected ? '#B68F5E' : '#999'}
+                          strokeWidth="0.45"
+                          strokeDasharray="1.2 0.8"
+                        />
+                      ) : null
+                    )}
+                  {(showMaskOverlay || drawMode !== 'none') &&
+                    exclusions.map((ex) =>
+                      ex.polygon?.length >= 3 ? (
+                        <polygon
+                          key={ex.id}
+                          points={ex.polygon.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
+                          fill="rgba(220, 38, 38, 0.18)"
+                          stroke="#EF4444"
+                          strokeWidth="0.45"
+                        />
+                      ) : null
+                    )}
+                </svg>
+              )}
+
+              <span className="pointer-events-none absolute top-3 left-3 z-10 rounded-full bg-[#1C1B19]/80 px-3 py-1 text-[11px] font-medium text-white">
+                {viewMode === 'designed' && designedImage
+                  ? resultMode === 'ai'
+                    ? 'AI Photorealistic Result'
+                    : 'Local Preview (Simulated)'
+                  : 'Original Wall'}
+              </span>
+              {viewMode === 'compare' && designedImage && (
+                <span className="pointer-events-none absolute top-3 right-3 z-10 rounded-full bg-white/90 px-3 py-1 text-[11px] font-semibold text-[#1C1B19] shadow-xs">
+                  {resultMode === 'ai'
+                    ? `AI Result · ${(pendingMaterial || selectedMaterial)?.name || ''}`
+                    : `Local Preview · ${(pendingMaterial || selectedMaterial)?.name || ''}`}
+                </span>
+              )}
+            </div>
+
+            {isDraggingFile && (
+              <div className="absolute inset-0 z-40 flex flex-col items-center justify-center bg-[#1C1B19]/75 text-white backdrop-blur-xs">
+                <ImagePlus className="h-10 w-10 text-[#C6A77D]" />
+                <p className="font-display mt-3 text-2xl font-semibold">Drop Your Room Photo</p>
+              </div>
+            )}
+          </div>
+
+          {/* Visible Compact Floating Grid Control Panel directly under the preview */}
+          <div
+            data-testid="floating-grid-controls"
+            className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[#DFD5C5] bg-white/95 px-3.5 py-2.5 shadow-md backdrop-blur-xs"
+          >
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-[#7D766B]">
+                Horizontal Grid
+              </span>
+              <div className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5DDD0] bg-[#FAF8F5] px-1.5 py-1">
+                <button
+                  type="button"
+                  data-testid="grid-cols-minus"
+                  disabled={effectiveCols <= 1}
+                  onClick={() => stepHorizontalGrid(-1)}
+                  aria-label="Decrease horizontal grid columns"
+                  className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#DFD7CA] bg-white text-[#1C1B19] transition hover:bg-[#F2ECE3] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Minus className="h-3.5 w-3.5" />
+                </button>
+                <span
+                  data-testid="grid-cols-value"
+                  className="min-w-[74px] text-center text-xs font-bold text-[#1C1B19]"
+                >
+                  {effectiveCols} {effectiveCols === 1 ? 'Column' : 'Columns'}
+                </span>
+                <button
+                  type="button"
+                  data-testid="grid-cols-plus"
+                  disabled={effectiveCols >= 50}
+                  onClick={() => stepHorizontalGrid(1)}
+                  aria-label="Increase horizontal grid columns"
+                  className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#DFD7CA] bg-white text-[#1C1B19] transition hover:bg-[#F2ECE3] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-[#7D766B]">
+                Vertical Grid
+              </span>
+              <div className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5DDD0] bg-[#FAF8F5] px-1.5 py-1">
+                <button
+                  type="button"
+                  data-testid="grid-rows-minus"
+                  disabled={effectiveRows <= 1}
+                  onClick={() => stepVerticalGrid(-1)}
+                  aria-label="Decrease vertical grid rows"
+                  className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#DFD7CA] bg-white text-[#1C1B19] transition hover:bg-[#F2ECE3] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Minus className="h-3.5 w-3.5" />
+                </button>
+                <span
+                  data-testid="grid-rows-value"
+                  className="min-w-[58px] text-center text-xs font-bold text-[#1C1B19]"
+                >
+                  {effectiveRows} {effectiveRows === 1 ? 'Row' : 'Rows'}
+                </span>
+                <button
+                  type="button"
+                  data-testid="grid-rows-plus"
+                  disabled={effectiveRows >= 50}
+                  onClick={() => stepVerticalGrid(1)}
+                  aria-label="Increase vertical grid rows"
+                  className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#DFD7CA] bg-white text-[#1C1B19] transition hover:bg-[#F2ECE3] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="grid-visibility-toggle"
+                onClick={() =>
+                  setGridConfig((g) => ({
+                    ...g,
+                    showGrid: !g.showGrid,
+                    showGridLines: !g.showGrid ? true : g.showGridLines,
+                  }))
+                }
+                className={`rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                  gridConfig.showGrid
+                    ? 'border-[#1C1B19] bg-[#1C1B19] text-white'
+                    : 'border-[#E5DDD0] bg-[#FAF8F5] text-[#4A4640]'
+                }`}
+              >
+                {gridConfig.showGrid ? 'Hide Grid' : 'Show Grid'}
+              </button>
+              <button
+                type="button"
+                data-testid="grid-reset-btn"
+                onClick={() => setGridConfig(DEFAULT_GRID_CONFIG)}
+                className="rounded-xl border border-[#E5DDD0] bg-white px-3 py-1.5 text-xs font-semibold text-[#1C1B19] hover:bg-[#FAF8F5]"
+              >
+                Reset
+              </button>
+            </div>
+          </div>
+
+          {/* Lighting Variations, Save Final Design, Optional AI Render & Download */}
+          <div className="flex flex-col gap-3 rounded-2xl border border-[#E5DDD0] bg-white p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="mr-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[#68635B]">
+                  <Wand2 className="h-3.5 w-3.5 text-[#B68F5E]" />
+                  Lighting:
+                </span>
+                {VARIATIONS.map((v) => (
+                  <button
+                    key={v.id}
+                    type="button"
+                    onClick={() => setActiveVariation(v)}
+                    className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                      activeVariation.id === v.id
+                        ? 'bg-[#1C1B19] text-white'
+                        : 'bg-[#F4EFE8] text-[#4A4640]'
+                    }`}
+                  >
+                    {v.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!designedImage || isBusy}
+                  onClick={handleSaveFinalDesign}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#1C1B19] px-3 py-2 text-xs font-semibold text-[#1C1B19] hover:bg-[#FAF8F5] disabled:opacity-40"
+                >
+                  <BookmarkCheck className="h-3.5 w-3.5" />
+                  Save Design
+                </button>
+                <button
+                  type="button"
+                  disabled={!designedImage && viewMode !== 'original'}
+                  onClick={handleDownload}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#B68F5E] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#9E7A4D] disabled:opacity-50"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download
+                </button>
+              </div>
+            </div>
+
+            {/* Phase 8: Optional Final AI Render (separate from normal local previews) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#EFE8DC] pt-2.5">
+              <span className="text-[11px] text-[#756C60]">
+                Local previews use 0 AI credits. Need a final photorealistic AI render?
+              </span>
+              <button
+                type="button"
+                disabled={isBusy || !pendingMaterial}
+                onClick={handleOptionalAiRender}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#1C1B19] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#33302C] disabled:opacity-40"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-[#C6A77D]" />
+                Generate Photorealistic Preview
+              </button>
+            </div>
+          </div>
+
+          {statusMessage && (
+            <p className="px-1 text-xs font-medium text-[#756C60]">{statusMessage}</p>
+          )}
+        </div>
+
+        {/* RIGHT SIDEBAR: Filters + Scrollable Grid of Large Material Thumbnails */}
+        <aside className="lg:col-span-5 flex flex-col gap-4">
+          <div className="flex flex-1 flex-col rounded-2xl border border-[#E5DDD0] bg-white p-4">
+            <div className="flex items-center justify-between border-b border-[#EFE8DC] pb-3">
+              <div>
+                <h3 className="font-display text-2xl font-semibold text-[#1C1B19]">
+                  Material Designs
+                </h3>
+                <p className="text-[11px] text-[#756E64]">
+                  Click any design to preview locally on your wall
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  ref={customDesignInputRef}
+                  type="file"
+                  accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                  className="hidden"
+                  onChange={(e) => {
+                    handleCustomDesignFileSelect(e.target.files?.[0])
+                    e.target.value = ''
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => customDesignInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 rounded-xl bg-[#1C1B19] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#33302C]"
+                >
+                  <Upload className="h-3 w-3 text-[#C6A77D]" />
+                  Upload Your Design
+                </button>
+                <span className="rounded-full bg-[#F4EFE8] px-2.5 py-1 text-[11px] font-semibold text-[#4A4640]">
+                  {rightSidebarMaterials.length}
+                </span>
+              </div>
+            </div>
+
+            {/* Phase 4: Custom Uploaded Design Preview & Crop Box */}
+            {customDesignDraft && (
+              <div className="mt-3 rounded-xl border border-[#B68F5E] bg-[#FAF6EF] p-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-[#1C1B19]">
+                    Custom Design Preview &amp; Crop
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCustomDesignDraft(null)}
+                    className="text-[#68635B] hover:text-[#1C1B19]"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+                <div className="mt-2 grid gap-2.5 sm:grid-cols-2">
+                  <div className="h-24 overflow-hidden rounded-lg border border-[#DFD5C5] bg-white">
+                    <img
+                      src={customDesignDraft.rawUrl}
+                      alt="Custom design preview"
+                      style={{ transform: `scale(${customDesignDraft.cropZoom})` }}
+                      className="h-full w-full object-cover transition-transform"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5 text-[11px]">
+                    <input
+                      type="text"
+                      value={customDesignDraft.name}
+                      onChange={(e) =>
+                        setCustomDesignDraft((d) => ({ ...d, name: e.target.value }))
+                      }
+                      placeholder="Design name"
+                      className="rounded-lg border border-[#DFD5C5] bg-white px-2 py-1 text-xs font-semibold text-[#1C1B19]"
+                    />
+                    <select
+                      value={customDesignDraft.materialType}
+                      onChange={(e) =>
+                        setCustomDesignDraft((d) => ({ ...d, materialType: e.target.value }))
+                      }
+                      className="rounded-lg border border-[#DFD5C5] bg-white px-2 py-1 text-xs text-[#1C1B19]"
+                    >
+                      <option value="Custom Marble">Marble</option>
+                      <option value="Custom Granite">Granite</option>
+                      <option value="Custom Tiles">Tiles</option>
+                      <option value="Custom Wallpaper">Wallpaper</option>
+                      <option value="Custom Wooden Panel">Wooden Panel</option>
+                      <option value="Custom Pattern">Custom Pattern</option>
+                    </select>
+                    <label className="text-[10px] text-[#5D574F]">
+                      Crop Zoom ({customDesignDraft.cropZoom.toFixed(1)}×)
+                      <input
+                        type="range"
+                        min={1}
+                        max={2}
+                        step={0.1}
+                        value={customDesignDraft.cropZoom}
+                        onChange={(e) =>
+                          setCustomDesignDraft((d) => ({ ...d, cropZoom: Number(e.target.value) }))
+                        }
+                        className="w-full accent-[#1C1B19]"
+                      />
+                    </label>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={handleSaveAndApplyCustomDesign}
+                  className="mt-2.5 w-full rounded-xl bg-[#1C1B19] py-2 text-xs font-semibold text-white hover:bg-[#33302C]"
+                >
+                  Save &amp; Apply Custom Design
+                </button>
+              </div>
+            )}
+
+            {/* Color, Texture, Finish Filters */}
+            <div className="mt-3 grid grid-cols-3 gap-2">
+              <select
+                value={colorFilter}
+                onChange={(e) => setColorFilter(e.target.value)}
+                aria-label="Color selection"
+                className="w-full rounded-xl border border-[#E5DDD0] bg-[#FAF8F5] px-2.5 py-2 text-xs text-[#1C1B19] outline-none focus:border-[#B68F5E]"
+              >
+                <option value="all">Color: All</option>
+                {colorOptions.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={textureFilter}
+                onChange={(e) => setTextureFilter(e.target.value)}
+                aria-label="Texture selection"
+                className="w-full rounded-xl border border-[#E5DDD0] bg-[#FAF8F5] px-2.5 py-2 text-xs text-[#1C1B19] outline-none focus:border-[#B68F5E]"
+              >
+                <option value="all">Texture: All</option>
+                {textureOptions.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={finishFilter}
+                onChange={(e) => setFinishFilter(e.target.value)}
+                aria-label="Finish selection"
+                className="w-full rounded-xl border border-[#E5DDD0] bg-[#FAF8F5] px-2.5 py-2 text-xs text-[#1C1B19] outline-none focus:border-[#B68F5E]"
+              >
+                <option value="all">Finish: All</option>
+                {finishOptions.map((f) => (
+                  <option key={f} value={f}>
+                    {f}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Scrollable Grid: 2 per row on mobile, 3 per row on desktop */}
+            <div className="mt-4 grid max-h-[540px] grid-cols-2 gap-3.5 overflow-y-auto pr-1 sm:grid-cols-3">
+              {rightSidebarMaterials.map((mat) => {
+                const isSelected = pendingMaterial?.id === mat.id
+                return (
+                  <button
+                    key={mat.id}
+                    type="button"
+                    title={`${mat.name} (${mat.materialType})`}
+                    aria-label={mat.name}
+                    onClick={() => handleSelectMaterialThumbnail(mat)}
+                    className={`group relative aspect-[4/3] w-full overflow-hidden rounded-xl border bg-[#EAE3D8] transition-all ${
+                      isSelected
+                        ? 'border-[#1C1B19] shadow-md ring-2 ring-[#1C1B19]'
+                        : 'border-[#E5DDD0] hover:border-[#B68F5E] hover:shadow-sm'
+                    }`}
+                  >
+                    <img
+                      src={getMaterialPreviewDataUrl(mat)}
+                      alt={mat.name}
+                      loading="lazy"
+                      className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                    />
+                    {isSelected && (
+                      <span className="absolute top-2 right-2 flex h-6 w-6 items-center justify-center rounded-full bg-[#1C1B19] text-white shadow">
+                        <Check className="h-3.5 w-3.5" />
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+
+            {/* Active Selection Summary */}
+            {pendingMaterial && (
+              <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-[#EDE6DA] bg-[#FAF8F5] p-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <img
+                    src={getMaterialPreviewDataUrl(pendingMaterial)}
+                    alt={pendingMaterial.name}
+                    className="h-14 w-20 shrink-0 rounded-lg border border-[#E5DDD0] object-cover"
+                  />
+                  <div className="min-w-0">
+                    <p className="truncate font-display text-lg font-semibold text-[#1C1B19]">
+                      {pendingMaterial.name}
+                    </p>
+                    <p className="truncate text-[11px] text-[#68635B]">
+                      {pendingMaterial.materialType} · {pendingMaterial.color} ·{' '}
+                      {pendingMaterial.finishType}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onToggleFavorite(pendingMaterial.id)}
+                  aria-label="Save favorite design"
+                  className="shrink-0 rounded-full bg-white p-2 text-[#1C1B19] shadow-xs"
+                >
+                  <Heart
+                    className={`h-4 w-4 ${isFavorite ? 'fill-[#B68F5E] text-[#B68F5E]' : ''}`}
+                  />
+                </button>
+              </div>
+            )}
+          </div>
+        </aside>
+      </div>
+
+      {/* Full-Screen Preview Modal */}
+      {fullscreen && (
+        <div className="fixed inset-0 z-50 flex flex-col bg-[#121110]/95 p-4 backdrop-blur-sm sm:p-8">
+          <div className="mx-auto flex w-full max-w-6xl items-center justify-between text-white">
+            <h3 className="font-display text-2xl font-semibold">
+              {selectedMaterial && designedImage ? selectedMaterial.name : originalImage.name}
+            </h3>
+            <button
+              type="button"
+              onClick={() => setFullscreen(false)}
+              aria-label="Close fullscreen preview"
+              className="rounded-full bg-white/10 p-2 text-white hover:bg-white/20"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+          <div className="relative mx-auto mt-4 flex-1 w-full max-w-6xl overflow-hidden rounded-2xl border border-white/15 bg-black">
+            <img
+              src={designedImage || originalImage.url}
+              alt="Fullscreen Wall Preview"
+              className="h-full w-full object-contain"
+            />
+            {designedImage && (
+              <>
+                <div
+                  className="absolute inset-0 overflow-hidden"
+                  style={{ clipPath: `inset(0 ${100 - sliderPos}% 0 0)` }}
+                >
+                  <img
+                    src={originalImage.url}
+                    alt="Original Wall Fullscreen"
+                    className="h-full w-full object-contain"
+                  />
+                </div>
+                <div
+                  className="pointer-events-none absolute inset-y-0 w-0.5 bg-white"
+                  style={{ left: `${sliderPos}%` }}
+                >
+                  <div className="absolute top-1/2 left-1/2 flex h-10 w-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-white text-[#1C1B19] shadow-xl">
+                    <Expand className="h-4 w-4" />
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={sliderPos}
+                  onChange={(e) => setSliderPos(Number(e.target.value))}
+                  aria-label="Fullscreen comparison slider"
+                  className="absolute inset-0 h-full w-full cursor-ew-resize opacity-0"
+                />
+              </>
+            )}
+          </div>
+        </div>
+      )}
+      {/* Non-intrusive temporary toast for incomplete polygon confirmation */}
+      {polygonToast && (
+        <div
+          role="status"
+          className="fixed right-5 bottom-5 z-50 rounded-xl bg-[#1C1B19] px-4 py-2.5 text-xs font-medium text-white shadow-xl"
+        >
+          {polygonToast}
+        </div>
+      )}
+    </section>
+  )
+}
