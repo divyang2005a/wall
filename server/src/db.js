@@ -458,7 +458,10 @@ export function getUsageStats() {
   if (!sqliteDb) {
     return {
       totalAnalysisRequests: 0,
+      successfulWallScans: 0,
       cachedAnalysisReuseCount: 0,
+      failedWallScans: 0,
+      localPreviewRenderCount: 0,
       imageGenerationRequests: 0,
     }
   }
@@ -466,7 +469,10 @@ export function getUsageStats() {
   const map = new Map(rows.map((r) => [r.metric_key, r.count]))
   return {
     totalAnalysisRequests: map.get('total_analysis_requests') || 0,
+    successfulWallScans: map.get('successful_wall_scans') || 0,
     cachedAnalysisReuseCount: map.get('cached_analysis_reuse_count') || 0,
+    failedWallScans: map.get('failed_wall_scans') || 0,
+    localPreviewRenderCount: map.get('local_preview_render_count') || 0,
     imageGenerationRequests: map.get('image_generation_requests') || 0,
   }
 }

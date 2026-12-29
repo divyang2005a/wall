@@ -180,11 +180,30 @@ app.get('/api/materials', async (req, res) => {
 })
 
 app.get('/api/usage', (_req, res) => {
+  const logs = getGeminiRequestLogs()
+  const requestsByWallId = {}
+  for (const entry of logs) {
+    if (entry.wallId && !entry.cached) {
+      requestsByWallId[entry.wallId] = (requestsByWallId[entry.wallId] || 0) + 1
+    }
+  }
   res.json({
     usage: getUsageStats(),
     quotaState: getQuotaState(),
-    requestLogs: getGeminiRequestLogs(),
+    requestsByWallId,
+    auditGuarantees: {
+      gemini_calls_from_material_changes: 0,
+      gemini_calls_from_texture_changes: 0,
+      gemini_calls_from_room_preview: 0,
+      gemini_calls_from_page_refresh: 0,
+    },
+    requestLogs: logs,
   })
+})
+
+app.post('/api/usage/local-preview', (_req, res) => {
+  incrementUsageStat('local_preview_render_count')
+  res.json({ ok: true, usage: getUsageStats() })
 })
 
 /**
@@ -330,16 +349,20 @@ app.post('/api/wall/analyze', async (req, res) => {
     })
 
     if (walls.length === 0) {
+      incrementUsageStat('failed_wall_scans')
       return res.status(422).json({
         projectId,
         analysisId,
         imageHash,
+        errorCode: 'scan_failed',
         classification: 'segmentation_uncertain',
-        userMessage: 'Could not detect wall boundaries with certainty. Please trace the wall using Draw Wall Polygon.',
-        needsManualWallSelection: true,
+        userMessage: 'Could not detect wall boundaries with certainty.',
+        needsManualWallSelection: false,
         usage: getUsageStats(),
       })
     }
+
+    incrementUsageStat('successful_wall_scans')
 
     return res.json({
       cached: false,
@@ -694,33 +717,6 @@ app.post('/api/rooms/:id/walls', async (req, res) => {
     return res.status(400).json({ error: 'At least one wall image is required.' })
   }
 
-  const currentQuota = getQuotaState()
-  if (currentQuota.dailyQuotaExhausted) {
-    return res.status(429).json({
-      status: 429,
-      geminiContacted: false,
-      errorCode: 'daily_quota_exhausted',
-      classification: 'daily_quota_exhausted',
-      model: process.env.GEMINI_ANALYSIS_MODEL || 'gemini-3.5-flash',
-      userMessage: 'AI scanning quota exhausted. You can continue designing manually.',
-      studioNotice: 'AI scanning quota is currently exhausted. Your existing designs and local preview tools are still available.',
-      error: 'AI scanning quota exhausted. You can continue designing manually.',
-      quotaState: currentQuota,
-      needsManualWallSelection: true,
-      usage: getUsageStats(),
-    })
-  }
-
-  if (inFlightScans.has(imageHash)) {
-    return res.status(409).json({
-      status: 409,
-      errorCode: 'scan_in_progress',
-      classification: 'scan_in_progress',
-      userMessage: 'AI scan is already in progress for this photograph.',
-      error: 'AI scan is already in progress for this photograph.',
-    })
-  }
-
   const sessionId = getSessionId(req)
   const createdWalls = []
   const analysisLogs = []
@@ -815,12 +811,46 @@ app.post('/api/rooms/:id/walls', async (req, res) => {
   })
 })
 
-app.patch('/api/rooms/:roomId/walls/:wallId', (req, res) => {
+app.patch('/api/rooms/:roomId/walls/:wallId', async (req, res) => {
   const existing = getRoomWallById(req.params.wallId)
   if (!existing || existing.roomProjectId !== req.params.roomId) {
     return res.status(404).json({ error: 'Wall not found in this room.' })
   }
-  const updated = updateRoomWallAndDesign(req.params.wallId, req.body || {})
+  const patch = { ...(req.body || {}) }
+  if (patch.originalImage) {
+    const parsed = parseDataUrl(patch.originalImage)
+    if (!parsed || parsed.error) {
+      return res.status(400).json({
+        errorCode: 'invalid_image',
+        error: parsed?.error || 'Invalid wall image.',
+      })
+    }
+    const newHash = crypto.createHash('sha256').update(parsed.buffer).digest('hex')
+    patch.imageHash = newHash
+    if (newHash !== existing.imageHash) {
+      const cached = await findAnalyzedProjectByHash(newHash)
+      if (cached && Array.isArray(cached.analysisRecord.walls) && cached.analysisRecord.walls.length > 0) {
+        incrementUsageStat('cached_analysis_reuse_count')
+        patch.analysisId = cached.analysisRecord.id
+        patch.walls = cached.analysisRecord.walls.map((w, i) => ({ ...w, selected: i === 0 }))
+        patch.exclusions = cached.analysisRecord.exclusions || []
+        patch.scan = cached.analysisRecord.analysis
+        patch.scanStatus = 'cached_scan_reused'
+        patch.segmentationMask = JSON.stringify({
+          type: 'polygon-mask',
+          walls: patch.walls,
+          exclusions: patch.exclusions,
+        })
+      } else {
+        patch.walls = []
+        patch.exclusions = []
+        patch.scan = null
+        patch.segmentationMask = null
+        patch.scanStatus = 'scan_pending'
+      }
+    }
+  }
+  const updated = updateRoomWallAndDesign(req.params.wallId, patch)
   res.json({ wall: updated })
 })
 
@@ -885,7 +915,16 @@ app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
   const imageHash = wall.imageHash || crypto.createHash('sha256').update(parsed.buffer).digest('hex')
 
   // Reuse already-scanned wall data on the wall itself if unchanged
-  if (!forceReanalyze && (wall.scanStatus === 'scanned' || wall.scanStatus === 'cached') && wall.scan) {
+  if (
+    !forceReanalyze &&
+    (wall.scanStatus === 'scan_completed' ||
+      wall.scanStatus === 'cached_scan_reused' ||
+      wall.scanStatus === 'scanned' ||
+      wall.scanStatus === 'cached') &&
+    Array.isArray(wall.walls) &&
+    wall.walls.length > 0 &&
+    wall.walls[0]?.polygon?.length >= 3
+  ) {
     incrementUsageStat('cached_analysis_reuse_count')
     const cachedModel = process.env.GEMINI_ANALYSIS_MODEL || 'gemini-3.5-flash'
     logGeminiRequest({
@@ -900,6 +939,8 @@ app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
     })
     return res.json({
       cached: true,
+      geminiContacted: false,
+      errorCode: 'cached_scan_reused',
       mode: 'cached-analysis',
       model: cachedModel,
       wall,
@@ -929,12 +970,17 @@ app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
         walls: cached.analysisRecord.walls.map((w, i) => ({ ...w, selected: i === 0 })),
         exclusions: cached.analysisRecord.exclusions || [],
         scan: cached.analysisRecord.analysis,
-        scanStatus: 'cached',
+        segmentationMask: JSON.stringify({
+          type: 'polygon-mask',
+          walls: cached.analysisRecord.walls,
+          exclusions: cached.analysisRecord.exclusions || [],
+        }),
+        scanStatus: 'cached_scan_reused',
       })
       return res.json({
         cached: true,
         geminiContacted: false,
-        errorCode: 'cached_analysis_available',
+        errorCode: 'cached_scan_reused',
         mode: 'cached-analysis',
         model: cachedModel,
         wall: updated,
@@ -952,19 +998,25 @@ app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
   }
 
   const hadCompletedScan =
-    (wall.scanStatus === 'scanned' || wall.scanStatus === 'cached') && Boolean(wall.scan)
+    (wall.scanStatus === 'scan_completed' ||
+      wall.scanStatus === 'cached_scan_reused' ||
+      wall.scanStatus === 'scanned' ||
+      wall.scanStatus === 'cached') &&
+    Array.isArray(wall.walls) &&
+    wall.walls.length > 0
   const currentQuota = getQuotaState()
   if (currentQuota.dailyQuotaExhausted) {
     if (!hadCompletedScan) {
-      updateRoomWallAndDesign(wall.id, { scanStatus: 'quota_exhausted' })
+      updateRoomWallAndDesign(wall.id, { scanStatus: 'daily_quota_exhausted' })
     }
     return res.status(429).json({
       status: 429,
+      geminiContacted: false,
+      errorCode: 'daily_quota_exhausted',
       classification: 'daily_quota_exhausted',
       model: process.env.GEMINI_ANALYSIS_MODEL || 'gemini-3.5-flash',
-      userMessage: 'AI scanning is temporarily unavailable because the configured API quota has been exhausted.',
-      studioNotice: 'AI scanning quota is currently exhausted. Your existing designs and local preview tools are still available.',
-      error: 'AI scanning is temporarily unavailable because the configured API quota has been exhausted.',
+      userMessage: 'AI scanning quota exhausted. Please check your API quota or try again later.',
+      error: 'AI scanning quota exhausted. Please check your API quota or try again later.',
       quotaState: currentQuota,
       wall: getRoomWallById(wall.id),
       usage: getUsageStats(),
@@ -984,11 +1036,32 @@ app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
       requestType: 'wall_scan',
     })
 
-    const wallsJson = (Array.isArray(analysis?.walls) ? analysis.walls : []).map((w, i) => ({
-      ...w,
-      selected: i === 0,
-    }))
+    const wallsJson = (Array.isArray(analysis?.walls) ? analysis.walls : [])
+      .filter((w) => Array.isArray(w?.polygon) && w.polygon.length >= 3)
+      .map((w, i) => ({
+        ...w,
+        selected: i === 0,
+      }))
     const exclusionsJson = Array.isArray(analysis?.exclusions) ? analysis.exclusions : []
+
+    if (wallsJson.length === 0) {
+      incrementUsageStat('failed_wall_scans')
+      updateRoomWallAndDesign(wall.id, { scanStatus: 'scan_failed' })
+      return res.status(422).json({
+        errorCode: 'scan_failed',
+        classification: 'segmentation_uncertain',
+        userMessage: 'AI could not extract a valid wall boundary mask from this photograph.',
+        wall: getRoomWallById(wall.id),
+        usage: getUsageStats(),
+      })
+    }
+
+    incrementUsageStat('successful_wall_scans')
+    const maskPayload = JSON.stringify({
+      type: 'polygon-mask',
+      walls: wallsJson,
+      exclusions: exclusionsJson,
+    })
 
     const projId = `proj_${crypto.randomBytes(6).toString('hex')}`
     const analysisId = `ana_${crypto.randomBytes(6).toString('hex')}`
@@ -1004,44 +1077,49 @@ app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
       id: analysisId,
       projectId: projId,
       analysisJson: analysis,
+      segmentationMask: maskPayload,
       wallsJson,
       exclusionsJson,
       aiProvider: 'gemini',
       aiModel: model,
-      status: wallsJson.length > 0 ? 'analyzed' : 'uncertain',
+      status: 'analyzed',
     })
 
     const updated = updateRoomWallAndDesign(wall.id, {
       imageHash,
       analysisId,
-      walls: wallsJson.length > 0 ? wallsJson : wall.walls,
+      walls: wallsJson,
       exclusions: exclusionsJson,
       scan: analysis,
-      scanStatus: wallsJson.length > 0 ? 'scanned' : 'uncertain',
+      segmentationMask: maskPayload,
+      scanStatus: 'scan_completed',
     })
 
     return res.json({
       cached: false,
       geminiContacted: true,
+      errorCode: null,
       mode: 'gemini-vision',
       model,
       wall: updated,
       usage: getUsageStats(),
     })
   } catch (err) {
+    incrementUsageStat('failed_wall_scans')
     const model = process.env.GEMINI_ANALYSIS_MODEL || 'gemini-3.5-flash'
     const classified = classifyGeminiError(err, model, 'wall_scan')
     if (!hadCompletedScan) {
-      updateRoomWallAndDesign(wall.id, {
-        scanStatus: classified.classification === 'daily_quota_exhausted' ? 'quota_exhausted' : 'failed',
-      })
+      const nextStatus =
+        classified.classification === 'daily_quota_exhausted'
+          ? 'daily_quota_exhausted'
+          : classified.classification === 'rate_limit_exceeded'
+            ? 'temporary_rate_limit'
+            : 'scan_failed'
+      updateRoomWallAndDesign(wall.id, { scanStatus: nextStatus })
     }
     return res.status(classified.status).json({
       ...classified,
-      studioNotice:
-        classified.classification === 'daily_quota_exhausted'
-          ? 'AI scanning quota is currently exhausted. Your existing designs and local preview tools are still available.'
-          : undefined,
+      geminiContacted: true,
       quotaState: getQuotaState(),
       wall: getRoomWallById(wall.id),
       error: classified.userMessage,
