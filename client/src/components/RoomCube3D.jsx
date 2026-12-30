@@ -303,10 +303,6 @@ export default function RoomCube3D({
     const D = Math.max(2, Number(roomDepthM || 4.2))
     const H = Math.max(2, Number(roomHeightM || 2.9))
 
-    const highlightGroup = new THREE.Group()
-    highlightGroupRef.current = highlightGroup
-    scene.add(highlightGroup)
-
     // Interactive Floor Surface (facing up, independent UV & material)
     const assignedFloor = slotWallMap['floor']
     const floorTexUrl = assignedFloor
@@ -327,57 +323,6 @@ export default function RoomCube3D({
     floorMesh.userData = { wallSlot: 'floor', wallId: assignedFloor?.id || null }
     scene.add(floorMesh)
     wallMeshesRef.current['floor'] = floorMesh
-
-    const isFloorSelected =
-      (assignedFloor && assignedFloor.id === activeWallId) ||
-      (!assignedFloor && activeWallSlot === 'floor')
-
-    if (isFloorSelected) {
-      const fBorderPts = [
-        new THREE.Vector3(-W / 2, -D / 2, 0.014),
-        new THREE.Vector3(W / 2, -D / 2, 0.014),
-        new THREE.Vector3(W / 2, D / 2, 0.014),
-        new THREE.Vector3(-W / 2, D / 2, 0.014),
-      ]
-      const fBorderGeo = new THREE.BufferGeometry().setFromPoints(fBorderPts)
-      const fBorderMat = new THREE.LineBasicMaterial({ color: 0xb68f5e })
-      const fBorderLoop = new THREE.LineLoop(fBorderGeo, fBorderMat)
-      fBorderLoop.rotation.x = -Math.PI / 2
-      fBorderLoop.position.set(0, 0, 0)
-      highlightGroup.add(fBorderLoop)
-
-      if (showGrid && (gridCols > 1 || gridRows > 1)) {
-        const fLines = computePerspectiveGridLines({
-          quad: [
-            { x: 0, y: 0 },
-            { x: 1, y: 0 },
-            { x: 1, y: 1 },
-            { x: 0, y: 1 },
-          ],
-          cols: gridCols,
-          rows: gridRows,
-          pattern: tilePattern,
-        })
-        const fGridPts = []
-        for (const ln of [...fLines.vertical, ...fLines.horizontal]) {
-          const x1 = -W / 2 + ln.start.x * W
-          const y1 = D / 2 - ln.start.y * D
-          const x2 = -W / 2 + ln.end.x * W
-          const y2 = D / 2 - ln.end.y * D
-          fGridPts.push(new THREE.Vector3(x1, y1, 0.012), new THREE.Vector3(x2, y2, 0.012))
-        }
-        const fgGeo = new THREE.BufferGeometry().setFromPoints(fGridPts)
-        const fgMat = new THREE.LineBasicMaterial({
-          color: new THREE.Color(groutColor || '#FFFFFF'),
-          transparent: true,
-          opacity: Math.min(1, Math.max(0.15, groutOpacity * 0.85)),
-        })
-        const fgLines = new THREE.LineSegments(fgGeo, fgMat)
-        fgLines.rotation.x = -Math.PI / 2
-        fgLines.position.set(0, 0, 0)
-        highlightGroup.add(fgLines)
-      }
-    }
 
     // Ceiling (FrontSide facing inward down so top-down orbit sees into room)
     const ceilGeo = new THREE.PlaneGeometry(W, D)
@@ -419,12 +364,45 @@ export default function RoomCube3D({
       mesh.userData = { wallSlot: spec.id, wallId: assigned?.id || null }
       scene.add(mesh)
       wallMeshesRef.current[spec.id] = mesh
+    }
+  }, [roomWalls, previewMap, roomWidthM, roomDepthM, roomHeightM]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Separate Overlay Layer: Selection highlight + independent per-surface 3D grid lines (zero base texture reload)
+  useEffect(() => {
+    const scene = sceneRef.current
+    if (!scene) return
+
+    if (highlightGroupRef.current) {
+      highlightGroupRef.current.traverse((obj) => {
+        obj.geometry?.dispose?.()
+        obj.material?.dispose?.()
+      })
+      scene.remove(highlightGroupRef.current)
+      highlightGroupRef.current = null
+    }
+
+    const W = Math.max(2, Number(roomWidthM || 4.8))
+    const D = Math.max(2, Number(roomDepthM || 4.2))
+    const H = Math.max(2, Number(roomHeightM || 2.9))
+
+    const highlightGroup = new THREE.Group()
+    highlightGroupRef.current = highlightGroup
+    scene.add(highlightGroup)
+
+    const surfaceSpecs = [
+      { id: 'front', w: W, h: H, pos: [0, H / 2, -D / 2], rotX: 0, rotY: 0 },
+      { id: 'back', w: W, h: H, pos: [0, H / 2, D / 2], rotX: 0, rotY: Math.PI },
+      { id: 'left', w: D, h: H, pos: [-W / 2, H / 2, 0], rotX: 0, rotY: Math.PI / 2 },
+      { id: 'right', w: D, h: H, pos: [W / 2, H / 2, 0], rotX: 0, rotY: -Math.PI / 2 },
+      { id: 'floor', w: W, h: D, pos: [0, 0, 0], rotX: -Math.PI / 2, rotY: 0 },
+    ]
+
+    for (const spec of surfaceSpecs) {
+      const assigned = slotWallMap[spec.id]
       const isSelected =
         (assigned && assigned.id === activeWallId) || (!assigned && activeWallSlot === spec.id)
 
       if (isSelected) {
-        // Highlight border around selected 3D wall
         const borderPts = [
           new THREE.Vector3(-spec.w / 2, -spec.h / 2, 0.015),
           new THREE.Vector3(spec.w / 2, -spec.h / 2, 0.015),
@@ -435,48 +413,56 @@ export default function RoomCube3D({
         const borderMat = new THREE.LineBasicMaterial({ color: 0xb68f5e })
         const borderLoop = new THREE.LineLoop(borderGeo, borderMat)
         borderLoop.position.set(...spec.pos)
+        borderLoop.rotation.x = spec.rotX
         borderLoop.rotation.y = spec.rotY
         highlightGroup.add(borderLoop)
+      }
 
-        // 3D Pattern Grid Lines on the selected wall surface
-        if (showGrid && (gridCols > 1 || gridRows > 1)) {
-          const lines = computePerspectiveGridLines({
-            quad: [
-              { x: 0, y: 0 },
-              { x: 1, y: 0 },
-              { x: 1, y: 1 },
-              { x: 0, y: 1 },
-            ],
-            cols: gridCols,
-            rows: gridRows,
-            pattern: tilePattern,
-          })
-          const gridPts = []
-          for (const ln of [...lines.vertical, ...lines.horizontal]) {
-            const x1 = -spec.w / 2 + ln.start.x * spec.w
-            const y1 = spec.h / 2 - ln.start.y * spec.h
-            const x2 = -spec.w / 2 + ln.end.x * spec.w
-            const y2 = spec.h / 2 - ln.end.y * spec.h
-            gridPts.push(new THREE.Vector3(x1, y1, 0.012), new THREE.Vector3(x2, y2, 0.012))
-          }
-          const gGeo = new THREE.BufferGeometry().setFromPoints(gridPts)
-          const gMat = new THREE.LineBasicMaterial({
-            color: new THREE.Color(groutColor || '#FFFFFF'),
-            transparent: true,
-            opacity: Math.min(1, Math.max(0.15, groutOpacity * 0.85)),
-          })
-          const gLines = new THREE.LineSegments(gGeo, gMat)
-          gLines.position.set(...spec.pos)
-          gLines.rotation.y = spec.rotY
-          highlightGroup.add(gLines)
+      const d = assigned?.design || {}
+      const sShowGrid = isSelected ? showGrid : Boolean(d.showGrid ?? false) && Boolean(d.materialId)
+      const sCols = isSelected ? gridCols : Number(d.gridColumns || 8)
+      const sRows = isSelected ? gridRows : Number(d.gridRows || 4)
+      const sPattern = isSelected ? tilePattern : d.tilePattern || 'straight'
+      const sGroutColor = isSelected ? groutColor : d.groutColor || '#FFFFFF'
+      const sGroutOpacity = isSelected ? groutOpacity : Number(d.groutOpacity ?? 0.72)
+
+      if (sShowGrid && (sCols > 1 || sRows > 1)) {
+        const lines = computePerspectiveGridLines({
+          quad: [
+            { x: 0, y: 0 },
+            { x: 1, y: 0 },
+            { x: 1, y: 1 },
+            { x: 0, y: 1 },
+          ],
+          cols: sCols,
+          rows: sRows,
+          pattern: sPattern,
+        })
+        const gridPts = []
+        for (const ln of [...lines.vertical, ...lines.horizontal]) {
+          const x1 = -spec.w / 2 + ln.start.x * spec.w
+          const y1 = spec.h / 2 - ln.start.y * spec.h
+          const x2 = -spec.w / 2 + ln.end.x * spec.w
+          const y2 = spec.h / 2 - ln.end.y * spec.h
+          gridPts.push(new THREE.Vector3(x1, y1, 0.012), new THREE.Vector3(x2, y2, 0.012))
         }
+        const gGeo = new THREE.BufferGeometry().setFromPoints(gridPts)
+        const gMat = new THREE.LineBasicMaterial({
+          color: new THREE.Color(sGroutColor || '#FFFFFF'),
+          transparent: true,
+          opacity: Math.min(1, Math.max(0.15, sGroutOpacity * 0.85)),
+        })
+        const gLines = new THREE.LineSegments(gGeo, gMat)
+        gLines.position.set(...spec.pos)
+        gLines.rotation.x = spec.rotX
+        gLines.rotation.y = spec.rotY
+        highlightGroup.add(gLines)
       }
     }
   }, [
     roomWalls,
     activeWallId,
     activeWallSlot,
-    previewMap,
     roomWidthM,
     roomDepthM,
     roomHeightM,

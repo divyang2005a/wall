@@ -287,9 +287,12 @@ app.post('/api/wall/analyze', async (req, res) => {
       errorCode: 'daily_quota_exhausted',
       classification: 'daily_quota_exhausted',
       model: process.env.GEMINI_ANALYSIS_MODEL || 'gemini-3.5-flash',
-      userMessage: 'AI scanning quota exhausted. You can continue designing manually.',
-      studioNotice: 'AI scanning quota is currently exhausted. Your existing designs and local preview tools are still available.',
-      error: 'AI scanning quota exhausted. You can continue designing manually.',
+      userMessage:
+        'Daily AI scan limit reached. Your existing scanned walls and material previews are still available. Try again after your API quota resets.',
+      studioNotice:
+        'Daily AI scan limit reached. Your existing scanned walls and material previews are still available. Try again after your API quota resets.',
+      error:
+        'Daily AI scan limit reached. Your existing scanned walls and material previews are still available. Try again after your API quota resets.',
       quotaState: currentQuota,
       needsManualWallSelection: true,
       usage: getUsageStats(),
@@ -1046,8 +1049,10 @@ app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
       errorCode: 'daily_quota_exhausted',
       classification: 'daily_quota_exhausted',
       model: process.env.GEMINI_ANALYSIS_MODEL || 'gemini-3.5-flash',
-      userMessage: 'AI scanning quota exhausted. Please check your API quota or try again later.',
-      error: 'AI scanning quota exhausted. Please check your API quota or try again later.',
+      userMessage:
+        'Daily AI scan limit reached. Your existing scanned walls and material previews are still available. Try again after your API quota resets.',
+      error:
+        'Daily AI scan limit reached. Your existing scanned walls and material previews are still available. Try again after your API quota resets.',
       quotaState: currentQuota,
       wall: getRoomWallById(wall.id),
       usage: getUsageStats(),

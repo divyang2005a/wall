@@ -129,7 +129,7 @@ export function classifyGeminiError(err, model, requestType = 'wall_scan') {
       userMessage =
         requestType === 'wall_generate'
           ? 'AI image generation quota has been exhausted. You can continue designing using Demo Mode.'
-          : 'AI scanning quota exhausted. You can continue designing manually.'
+          : 'Daily AI scan limit reached. Your existing scanned walls and material previews are still available. Try again after your API quota resets.'
     } else {
       classification = 'rate_limit_exceeded'
       errorCode = 'rate_limit_exceeded'

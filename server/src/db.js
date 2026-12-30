@@ -361,22 +361,49 @@ export async function findAnalyzedProjectByHash(imageHash) {
        ORDER BY created_at DESC LIMIT 1`
     )
     .get(imageHash)
-  if (!project) return null
-  const latestAnalysis = sqliteDb
+  if (project) {
+    const latestAnalysis = sqliteDb
+      .prepare(
+        `SELECT * FROM wall_analysis
+         WHERE project_id = ? AND status IN ('analyzed', 'segmented')
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(project.id)
+    if (latestAnalysis) {
+      return {
+        project,
+        analysisRecord: {
+          ...latestAnalysis,
+          analysis: JSON.parse(latestAnalysis.analysis_json || '{}'),
+          walls: JSON.parse(latestAnalysis.walls_json || '[]'),
+          exclusions: JSON.parse(latestAnalysis.exclusions_json || '[]'),
+        },
+      }
+    }
+  }
+
+  // Fallback shared cache: check room_walls for any already-completed valid AI scan with this exact image hash
+  const roomWall = sqliteDb
     .prepare(
-      `SELECT * FROM wall_analysis
-       WHERE project_id = ? AND status IN ('analyzed', 'segmented')
+      `SELECT * FROM room_walls
+       WHERE image_hash = ?
+         AND scan_status IN ('scan_completed', 'cached_scan_reused', 'scanned', 'cached')
+         AND length(walls_json) > 5
        ORDER BY created_at DESC LIMIT 1`
     )
-    .get(project.id)
-  if (!latestAnalysis) return null
+    .get(imageHash)
+  if (!roomWall) return null
+  const parsedWalls = JSON.parse(roomWall.walls_json || '[]')
+  if (!Array.isArray(parsedWalls) || parsedWalls.length === 0) return null
   return {
-    project,
+    project: { id: roomWall.room_project_id, image_hash: imageHash },
     analysisRecord: {
-      ...latestAnalysis,
-      analysis: JSON.parse(latestAnalysis.analysis_json || '{}'),
-      walls: JSON.parse(latestAnalysis.walls_json || '[]'),
-      exclusions: JSON.parse(latestAnalysis.exclusions_json || '[]'),
+      id: roomWall.analysis_id || roomWall.id,
+      ai_provider: 'gemini',
+      ai_model: process.env.GEMINI_ANALYSIS_MODEL || 'gemini-3.5-flash',
+      analysis: roomWall.scan_json ? JSON.parse(roomWall.scan_json) : { walls: parsedWalls },
+      walls: parsedWalls,
+      exclusions: JSON.parse(roomWall.exclusions_json || '[]'),
     },
   }
 }

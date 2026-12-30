@@ -218,7 +218,21 @@ export default function WallStudio({
   const [customDesignDraft, setCustomDesignDraft] = useState(null) // { rawUrl, name, materialType, cropZoom }
   const customDesignInputRef = useRef(null)
   const [quotaExhausted, setQuotaExhausted] = useState(false)
+  const [quotaNoticeDismissed, setQuotaNoticeDismissed] = useState(false)
+  const quotaNoticeShownRef = useRef(false)
   const [imageLoadVersion, setImageLoadVersion] = useState(0)
+
+  useEffect(() => {
+    if (quotaExhausted) {
+      if (!quotaNoticeShownRef.current) {
+        quotaNoticeShownRef.current = true
+        setQuotaNoticeDismissed(false)
+      }
+    } else {
+      quotaNoticeShownRef.current = false
+      setQuotaNoticeDismissed(false)
+    }
+  }, [quotaExhausted])
 
   const getReadableScanStatus = (rawStatus, isScanningThisWall = false) => {
     if (isScanningThisWall) return 'Scanning'
@@ -299,22 +313,28 @@ export default function WallStudio({
 
   const stepHorizontalGrid = (delta) => {
     setGridConfig((g) => {
-      const base = g.mode === 'real' ? effectiveCols : g.cols
+      const base = g.mode === 'custom' ? g.cols : effectiveCols
+      const nextCols = Math.min(50, Math.max(1, base + delta))
       return {
         ...g,
         mode: 'custom',
-        cols: Math.min(50, Math.max(1, base + delta)),
+        cols: nextCols,
+        rows: g.mode === 'custom' ? g.rows : effectiveRows,
+        tileWidthMm: Math.max(50, Math.round(surfaceDimsMm.surfaceWidthMm / nextCols)),
       }
     })
   }
 
   const stepVerticalGrid = (delta) => {
     setGridConfig((g) => {
-      const base = g.mode === 'real' ? effectiveRows : g.rows
+      const base = g.mode === 'custom' ? g.rows : effectiveRows
+      const nextRows = Math.min(50, Math.max(1, base + delta))
       return {
         ...g,
         mode: 'custom',
-        rows: Math.min(50, Math.max(1, base + delta)),
+        cols: g.mode === 'custom' ? g.cols : effectiveCols,
+        rows: nextRows,
+        tileHeightMm: Math.max(50, Math.round(surfaceDimsMm.surfaceHeightMm / nextRows)),
       }
     })
   }
@@ -592,6 +612,7 @@ export default function WallStudio({
         setResultMode('local')
         setViewMode('compare')
         setLocalPreviewCount((c) => c + 1)
+        fetch(apiUrl('/api/usage/local-preview'), { method: 'POST' }).catch(() => {})
         setStatusMessage(`Instant cached preview for "${mat.name}" (0 AI calls).`)
         return
       }
@@ -619,6 +640,7 @@ export default function WallStudio({
       setResultMode('local')
       setViewMode('compare')
       setLocalPreviewCount((c) => c + 1)
+      fetch(apiUrl('/api/usage/local-preview'), { method: 'POST' }).catch(() => {})
       setStatusMessage(`Local preview rendered for "${mat.name}" (0 AI calls).`)
     },
     [walls, exclusions, activeVariation, imageHash, gridConfig, effectiveCols, effectiveRows, activeRoomWallId]
@@ -1357,18 +1379,24 @@ export default function WallStudio({
   ) => {
     if (!roomId || !wallId) return null
     if (inFlightWallScansRef.current.has(wallId)) return null
-    if (quotaExhausted && !isExplicitRetry && !forceReanalyze) {
+    if (quotaExhausted) {
       setRoomProject((prev) =>
         prev
           ? {
               ...prev,
               walls: prev.walls.map((w) =>
-                w.id === wallId ? { ...w, scanStatus: 'daily_quota_exhausted' } : w
+                w.id === wallId &&
+                w.scanStatus !== 'scan_completed' &&
+                w.scanStatus !== 'cached_scan_reused'
+                  ? { ...w, scanStatus: 'daily_quota_exhausted' }
+                  : w
               ),
             }
           : prev
       )
-      setApiError('AI scanning quota exhausted. Please check your API quota or try again later.')
+      setApiError(
+        'Daily AI scan limit reached. Your existing scanned walls and material previews are still available. Try again after your API quota resets.'
+      )
       return null
     }
 
@@ -2331,13 +2359,23 @@ export default function WallStudio({
         </div>
       )}
 
-      {apiError && (
-        <div className="mt-4 flex items-start gap-3 rounded-2xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950">
+      {((quotaExhausted && !quotaNoticeDismissed) || (!quotaExhausted && apiError)) && (
+        <div
+          data-testid="studio-quota-notice"
+          className="mt-4 flex items-start gap-3 rounded-2xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950"
+        >
           <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
-          <p className="flex-1 font-medium">{apiError}</p>
+          <p className="flex-1 font-medium">
+            {quotaExhausted
+              ? 'Daily AI scan limit reached. Your existing scanned walls and material previews are still available. Try again after your API quota resets.'
+              : apiError}
+          </p>
           <button
             type="button"
-            onClick={() => setApiError('')}
+            onClick={() => {
+              if (quotaExhausted) setQuotaNoticeDismissed(true)
+              setApiError('')
+            }}
             className="rounded-lg p-1 text-amber-800 hover:bg-amber-100"
             aria-label="Dismiss notice"
           >
@@ -2500,8 +2538,14 @@ export default function WallStudio({
                     {rw && hasFailed && (
                       <button
                         type="button"
+                        disabled={quotaExhausted || Boolean(scanningWallId)}
+                        title={
+                          quotaExhausted
+                            ? 'Daily AI scan limit reached — retry after API quota resets'
+                            : 'Retry AI wall scan'
+                        }
                         onClick={() => scanRoomWallById(roomProject.id, rw.id, null, null, false, true)}
-                        className="rounded-lg bg-[#1C1B19] px-2 py-1 text-[10px] font-semibold text-white"
+                        className="rounded-lg bg-[#1C1B19] px-2 py-1 text-[10px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40"
                       >
                         Retry
                       </button>
@@ -2658,10 +2702,14 @@ export default function WallStudio({
 
               <button
                 type="button"
-                disabled={isBusy || Boolean(scanningWallId)}
+                disabled={isBusy || Boolean(scanningWallId) || quotaExhausted}
                 onClick={() => runRoomAnalysis(loadedImageRef.current, false)}
-                className="inline-flex items-center gap-1 rounded-xl border border-[#E5DDD0] bg-[#FAF8F5] px-2.5 py-2 text-xs font-semibold text-[#1C1B19] hover:border-[#B68F5E] disabled:opacity-50"
-                title="Run one-time AI wall analysis (reuses cached result if unchanged)"
+                className="inline-flex items-center gap-1 rounded-xl border border-[#E5DDD0] bg-[#FAF8F5] px-2.5 py-2 text-xs font-semibold text-[#1C1B19] hover:border-[#B68F5E] disabled:cursor-not-allowed disabled:opacity-40"
+                title={
+                  quotaExhausted
+                    ? 'Daily AI scan limit reached — retry after API quota resets'
+                    : 'Run one-time AI wall analysis (reuses cached result if unchanged)'
+                }
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${isBusy ? 'animate-spin' : ''}`} />
                 {scanningWallId ? 'Scanning…' : 'Analyze Wall'}
@@ -3172,6 +3220,136 @@ export default function WallStudio({
                 </button>
               </div>
             </div>
+
+            {/* Independent Live Surface Grid Controls (Columns, Rows, Show/Hide Grid, Reset Grid) */}
+            {(() => {
+              const gridDisabled =
+                detectedLayoutMode === 'wallpaper' ||
+                (detectedLayoutMode === 'marble_slab' && gridConfig.slabMode === 'full_slab')
+              const derivedW = Math.round(surfaceDimsMm.surfaceWidthMm / Math.max(1, effectiveCols))
+              const derivedH = Math.round(surfaceDimsMm.surfaceHeightMm / Math.max(1, effectiveRows))
+              return (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#EFE8DC] bg-[#FAF8F5] px-3 py-2">
+                  {gridDisabled ? (
+                    <span className="text-[11px] font-medium text-[#6A6359]">
+                      {detectedLayoutMode === 'wallpaper'
+                        ? 'Continuous Wallpaper — no artificial tile grid.'
+                        : 'Full Slab Mode — no artificial tile grid. Switch to Tile-Style Marble to enable grid.'}
+                    </span>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-[#6A6359]">
+                            Columns
+                          </span>
+                          <button
+                            type="button"
+                            data-testid="surface-cols-minus"
+                            aria-label="Decrease surface columns"
+                            disabled={effectiveCols <= 1}
+                            onClick={() => stepHorizontalGrid(-1)}
+                            className="flex h-6 w-6 items-center justify-center rounded-md border border-[#DFD7CA] bg-white text-[#1C1B19] disabled:opacity-40"
+                          >
+                            <Minus className="h-3 w-3" />
+                          </button>
+                          <span
+                            data-testid="surface-cols-value"
+                            className="min-w-[22px] text-center text-xs font-bold text-[#1C1B19]"
+                          >
+                            {effectiveCols}
+                          </span>
+                          <button
+                            type="button"
+                            data-testid="surface-cols-plus"
+                            aria-label="Increase surface columns"
+                            disabled={effectiveCols >= 50}
+                            onClick={() => stepHorizontalGrid(1)}
+                            className="flex h-6 w-6 items-center justify-center rounded-md border border-[#DFD7CA] bg-white text-[#1C1B19] disabled:opacity-40"
+                          >
+                            <Plus className="h-3 w-3" />
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-[#6A6359]">
+                            Rows
+                          </span>
+                          <button
+                            type="button"
+                            data-testid="surface-rows-minus"
+                            aria-label="Decrease surface rows"
+                            disabled={effectiveRows <= 1}
+                            onClick={() => stepVerticalGrid(-1)}
+                            className="flex h-6 w-6 items-center justify-center rounded-md border border-[#DFD7CA] bg-white text-[#1C1B19] disabled:opacity-40"
+                          >
+                            <Minus className="h-3 w-3" />
+                          </button>
+                          <span
+                            data-testid="surface-rows-value"
+                            className="min-w-[22px] text-center text-xs font-bold text-[#1C1B19]"
+                          >
+                            {effectiveRows}
+                          </span>
+                          <button
+                            type="button"
+                            data-testid="surface-rows-plus"
+                            aria-label="Increase surface rows"
+                            disabled={effectiveRows >= 50}
+                            onClick={() => stepVerticalGrid(1)}
+                            className="flex h-6 w-6 items-center justify-center rounded-md border border-[#DFD7CA] bg-white text-[#1C1B19] disabled:opacity-40"
+                          >
+                            <Plus className="h-3 w-3" />
+                          </button>
+                        </div>
+
+                        <span className="text-[10px] font-medium text-[#756E64]">
+                          Tile: {derivedW} × {derivedH} mm
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="surface-grid-toggle"
+                          onClick={() =>
+                            setGridConfig((g) => ({
+                              ...g,
+                              showGrid: !g.showGrid,
+                              showGridLines: !g.showGrid,
+                            }))
+                          }
+                          className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold ${
+                            gridConfig.showGrid
+                              ? 'border-[#1C1B19] bg-[#1C1B19] text-white'
+                              : 'border-[#DFD7CA] bg-white text-[#4A4640]'
+                          }`}
+                        >
+                          {gridConfig.showGrid ? 'Show Grid: ON' : 'Show Grid: OFF'}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="surface-grid-reset"
+                          onClick={() =>
+                            setGridConfig((g) => ({
+                              ...g,
+                              mode: 'auto',
+                              showGrid: true,
+                              showGridLines: true,
+                              tileWidthMm: 600,
+                              tileHeightMm: 1200,
+                            }))
+                          }
+                          className="rounded-lg border border-[#DFD7CA] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#1C1B19] hover:border-[#B68F5E]"
+                        >
+                          Reset Grid
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )
+            })()}
 
             {/* Mode-Specific Controls */}
             {detectedLayoutMode === 'tile' && (
