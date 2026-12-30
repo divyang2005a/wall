@@ -177,6 +177,14 @@ function runAdditiveMigrations(db) {
   ensureColumn(db, 'wall_designs', 'wall_width_mm', 'INTEGER DEFAULT 3600')
   ensureColumn(db, 'wall_designs', 'wall_height_mm', 'INTEGER DEFAULT 2700')
   ensureColumn(db, 'wall_designs', 'has_wall_measurements', 'INTEGER DEFAULT 0')
+  ensureColumn(db, 'wall_designs', 'surface_type', "TEXT DEFAULT 'wall'")
+  ensureColumn(db, 'wall_designs', 'layout_mode', "TEXT DEFAULT 'auto'")
+  ensureColumn(db, 'wall_designs', 'material_type', 'TEXT')
+  ensureColumn(db, 'wall_designs', 'orientation', "TEXT DEFAULT 'horizontal'")
+  ensureColumn(db, 'wall_designs', 'slab_width_mm', 'INTEGER DEFAULT 1600')
+  ensureColumn(db, 'wall_designs', 'slab_height_mm', 'INTEGER DEFAULT 3200')
+  ensureColumn(db, 'wall_designs', 'panel_gap_mm', 'INTEGER DEFAULT 4')
+  ensureColumn(db, 'wall_designs', 'slab_mode', "TEXT DEFAULT 'full_slab'")
   db.exec('CREATE INDEX IF NOT EXISTS idx_wall_projects_hash ON wall_projects(image_hash)')
 
   const initStat = db.prepare('INSERT OR IGNORE INTO ai_usage_stats (metric_key, count) VALUES (?, 0)')
@@ -694,7 +702,9 @@ export function getRoomWallById(wallId) {
         d.grout_color, d.grout_opacity, d.grout_style, d.tile_pattern,
         d.grid_mode, d.show_grid, d.show_grid_lines,
         d.texture_scale, d.texture_rotation, d.texture_offset_x, d.texture_offset_y,
-        d.texture_brightness, d.texture_repeat, d.variation, d.saved_preview, d.design_status
+        d.texture_brightness, d.texture_repeat, d.variation, d.saved_preview, d.design_status,
+        d.surface_type, d.layout_mode, d.material_type, d.orientation,
+        d.slab_width_mm, d.slab_height_mm, d.panel_gap_mm, d.slab_mode, d.updated_at AS design_updated_at
        FROM room_walls w
        LEFT JOIN wall_designs d ON d.wall_id = w.id
        WHERE w.id = ?`
@@ -748,6 +758,15 @@ function formatRoomWallRow(r) {
       variation: r.variation || 'natural',
       savedPreview: r.saved_preview || null,
       designStatus: r.design_status || 'draft',
+      surfaceType: r.surface_type || (r.wall_slot === 'floor' ? 'floor' : 'wall'),
+      layoutMode: r.layout_mode || 'auto',
+      materialType: r.material_type || null,
+      orientation: r.orientation || 'horizontal',
+      slabWidthMm: r.slab_width_mm ?? 1600,
+      slabHeightMm: r.slab_height_mm ?? 3200,
+      panelGapMm: r.panel_gap_mm ?? 4,
+      slabMode: r.slab_mode || 'full_slab',
+      updatedAt: r.design_updated_at || null,
     },
   }
 }
@@ -764,7 +783,9 @@ export function getRoomProjectWithWalls(roomId) {
         d.grout_color, d.grout_opacity, d.grout_style, d.tile_pattern,
         d.grid_mode, d.show_grid, d.show_grid_lines,
         d.texture_scale, d.texture_rotation, d.texture_offset_x, d.texture_offset_y,
-        d.texture_brightness, d.texture_repeat, d.variation, d.saved_preview, d.design_status
+        d.texture_brightness, d.texture_repeat, d.variation, d.saved_preview, d.design_status,
+        d.surface_type, d.layout_mode, d.material_type, d.orientation,
+        d.slab_width_mm, d.slab_height_mm, d.panel_gap_mm, d.slab_mode, d.updated_at AS design_updated_at
        FROM room_walls w
        LEFT JOIN wall_designs d ON d.wall_id = w.id
        WHERE w.room_project_id = ?
@@ -873,7 +894,9 @@ export function updateRoomWallAndDesign(wallId, patch = {}) {
            tile_pattern = ?, grid_mode = ?, show_grid = ?, show_grid_lines = ?,
            texture_scale = ?, texture_rotation = ?, texture_offset_x = ?, texture_offset_y = ?,
            texture_brightness = ?, texture_repeat = ?, variation = ?, saved_preview = ?,
-           design_status = ?, updated_at = CURRENT_TIMESTAMP
+           design_status = ?, surface_type = ?, layout_mode = ?, material_type = ?,
+           orientation = ?, slab_width_mm = ?, slab_height_mm = ?, panel_gap_mm = ?,
+           slab_mode = ?, updated_at = CURRENT_TIMESTAMP
        WHERE wall_id = ?`
     )
     .run(
@@ -908,6 +931,14 @@ export function updateRoomWallAndDesign(wallId, patch = {}) {
       d.variation ?? cur.variation,
       d.savedPreview !== undefined ? d.savedPreview : cur.savedPreview,
       d.designStatus ?? (d.materialId ? 'designed' : cur.designStatus),
+      d.surfaceType ?? cur.surfaceType,
+      d.layoutMode ?? cur.layoutMode,
+      d.materialType !== undefined ? d.materialType : cur.materialType,
+      d.orientation ?? cur.orientation,
+      d.slabWidthMm ?? cur.slabWidthMm,
+      d.slabHeightMm ?? cur.slabHeightMm,
+      d.panelGapMm ?? cur.panelGapMm,
+      d.slabMode ?? cur.slabMode,
       wallId
     )
 

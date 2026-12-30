@@ -9,6 +9,7 @@ const WALL_SLOTS = [
   { id: 'left', label: 'Left Wall' },
   { id: 'right', label: 'Right Wall' },
   { id: 'back', label: 'Back Wall' },
+  { id: 'floor', label: 'Floor' },
 ]
 
 function makePlaceholderTexture(label) {
@@ -89,6 +90,7 @@ export default function RoomCube3D({
   const wallMeshesRef = useRef({})
   const highlightGroupRef = useRef(null)
   const textureCacheRef = useRef(new Map())
+  const maxAnisotropyRef = useRef(4)
   const slotFileInputRef = useRef(null)
   const [pendingSlotUpload, setPendingSlotUpload] = useState('front')
 
@@ -122,10 +124,15 @@ export default function RoomCube3D({
           loadedTex.repeat.set(1, scaleY)
           loadedTex.offset.set(0, (1 - scaleY) / 2)
         }
+        loadedTex.anisotropy = maxAnisotropyRef.current
+        loadedTex.generateMipmaps = true
+        loadedTex.minFilter = THREE.LinearMipmapLinearFilter
+        loadedTex.magFilter = THREE.LinearFilter
         loadedTex.needsUpdate = true
       }
     })
     tex.colorSpace = THREE.SRGBColorSpace
+    tex.anisotropy = maxAnisotropyRef.current
     if (textureCacheRef.current.size > 24) {
       const oldestKey = textureCacheRef.current.keys().next().value
       const oldestTex = textureCacheRef.current.get(oldestKey)
@@ -177,6 +184,7 @@ export default function RoomCube3D({
     const renderer = new THREE.WebGLRenderer({ antialias: true })
     renderer.setSize(width, height)
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    maxAnisotropyRef.current = Math.min(16, renderer.capabilities.getMaxAnisotropy() || 4)
     container.innerHTML = ''
     container.appendChild(renderer.domElement)
 
@@ -268,33 +276,108 @@ export default function RoomCube3D({
     const scene = sceneRef.current
     if (!scene) return
 
-    // Clear previous room meshes & highlights
-    Object.values(wallMeshesRef.current).forEach((m) => scene.remove(m))
+    // Clear previous room meshes & highlights (dispose geometries & materials to prevent WebGL leaks)
+    Object.values(wallMeshesRef.current).forEach((m) => {
+      scene.remove(m)
+      m.geometry?.dispose?.()
+      m.material?.dispose?.()
+    })
     wallMeshesRef.current = {}
     if (highlightGroupRef.current) {
+      highlightGroupRef.current.traverse((obj) => {
+        obj.geometry?.dispose?.()
+        obj.material?.dispose?.()
+      })
       scene.remove(highlightGroupRef.current)
       highlightGroupRef.current = null
     }
     scene.children
       .filter((c) => c.userData?.isRoomShell)
-      .forEach((c) => scene.remove(c))
+      .forEach((c) => {
+        scene.remove(c)
+        c.geometry?.dispose?.()
+        c.material?.dispose?.()
+      })
 
     const W = Math.max(2, Number(roomWidthM || 4.8))
     const D = Math.max(2, Number(roomDepthM || 4.2))
     const H = Math.max(2, Number(roomHeightM || 2.9))
 
-    // Floor (facing up)
+    const highlightGroup = new THREE.Group()
+    highlightGroupRef.current = highlightGroup
+    scene.add(highlightGroup)
+
+    // Interactive Floor Surface (facing up, independent UV & material)
+    const assignedFloor = slotWallMap['floor']
+    const floorTexUrl = assignedFloor
+      ? previewMap[assignedFloor.id] || assignedFloor.design?.savedPreview || assignedFloor.originalImage
+      : null
+    const floorTex = floorTexUrl
+      ? getTextureForUrl(floorTexUrl, W / D, 'Floor')
+      : makeFloorTexture()
     const floorGeo = new THREE.PlaneGeometry(W, D)
     const floorMat = new THREE.MeshStandardMaterial({
-      map: makeFloorTexture(),
-      roughness: 0.85,
+      map: floorTex,
+      roughness: 0.82,
       side: THREE.FrontSide,
     })
     const floorMesh = new THREE.Mesh(floorGeo, floorMat)
     floorMesh.rotation.x = -Math.PI / 2
     floorMesh.position.set(0, 0, 0)
-    floorMesh.userData = { isRoomShell: true }
+    floorMesh.userData = { wallSlot: 'floor', wallId: assignedFloor?.id || null }
     scene.add(floorMesh)
+    wallMeshesRef.current['floor'] = floorMesh
+
+    const isFloorSelected =
+      (assignedFloor && assignedFloor.id === activeWallId) ||
+      (!assignedFloor && activeWallSlot === 'floor')
+
+    if (isFloorSelected) {
+      const fBorderPts = [
+        new THREE.Vector3(-W / 2, -D / 2, 0.014),
+        new THREE.Vector3(W / 2, -D / 2, 0.014),
+        new THREE.Vector3(W / 2, D / 2, 0.014),
+        new THREE.Vector3(-W / 2, D / 2, 0.014),
+      ]
+      const fBorderGeo = new THREE.BufferGeometry().setFromPoints(fBorderPts)
+      const fBorderMat = new THREE.LineBasicMaterial({ color: 0xb68f5e })
+      const fBorderLoop = new THREE.LineLoop(fBorderGeo, fBorderMat)
+      fBorderLoop.rotation.x = -Math.PI / 2
+      fBorderLoop.position.set(0, 0, 0)
+      highlightGroup.add(fBorderLoop)
+
+      if (showGrid && (gridCols > 1 || gridRows > 1)) {
+        const fLines = computePerspectiveGridLines({
+          quad: [
+            { x: 0, y: 0 },
+            { x: 1, y: 0 },
+            { x: 1, y: 1 },
+            { x: 0, y: 1 },
+          ],
+          cols: gridCols,
+          rows: gridRows,
+          pattern: tilePattern,
+        })
+        const fGridPts = []
+        for (const ln of [...fLines.vertical, ...fLines.horizontal]) {
+          const x1 = -W / 2 + ln.start.x * W
+          const y1 = D / 2 - ln.start.y * D
+          const x2 = -W / 2 + ln.end.x * W
+          const y2 = D / 2 - ln.end.y * D
+          fGridPts.push(new THREE.Vector3(x1, y1, 0.012), new THREE.Vector3(x2, y2, 0.012))
+        }
+        const fgGeo = new THREE.BufferGeometry().setFromPoints(fGridPts)
+        const fgMat = new THREE.LineBasicMaterial({
+          color: new THREE.Color(groutColor || '#FFFFFF'),
+          transparent: true,
+          opacity: Math.min(1, Math.max(0.15, groutOpacity * 0.85)),
+        })
+        const fgLines = new THREE.LineSegments(fgGeo, fgMat)
+        fgLines.rotation.x = -Math.PI / 2
+        fgLines.position.set(0, 0, 0)
+        highlightGroup.add(fgLines)
+      }
+    }
 
     // Ceiling (FrontSide facing inward down so top-down orbit sees into room)
     const ceilGeo = new THREE.PlaneGeometry(W, D)
@@ -316,10 +399,6 @@ export default function RoomCube3D({
       { id: 'left', label: 'Left Wall', w: D, h: H, pos: [-W / 2, H / 2, 0], rotY: Math.PI / 2 },
       { id: 'right', label: 'Right Wall', w: D, h: H, pos: [W / 2, H / 2, 0], rotY: -Math.PI / 2 },
     ]
-
-    const highlightGroup = new THREE.Group()
-    highlightGroupRef.current = highlightGroup
-    scene.add(highlightGroup)
 
     for (const spec of wallSpecs) {
       const assigned = slotWallMap[spec.id]

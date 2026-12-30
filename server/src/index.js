@@ -785,7 +785,7 @@ app.post('/api/rooms/:id/walls', async (req, res) => {
 
     const wallId = `rw_${crypto.randomBytes(6).toString('hex')}`
     const designId = `wd_${crypto.randomBytes(6).toString('hex')}`
-    const created = addWallToRoom({
+    let created = addWallToRoom({
       wallId,
       designId,
       roomProjectId: room.id,
@@ -798,6 +798,12 @@ app.post('/api/rooms/:id/walls', async (req, res) => {
       exclusionsJson,
       materialId: item.materialId || null,
     })
+    if (item.wallSlot === 'floor') {
+      created = updateRoomWallAndDesign(wallId, {
+        scanStatus: 'floor_surface',
+        design: { surfaceType: 'floor' },
+      })
+    }
     createdWalls.push(created)
     analysisLogs.push({ wallId, imageHash, analysisStatus })
   }
@@ -827,7 +833,9 @@ app.patch('/api/rooms/:roomId/walls/:wallId', async (req, res) => {
     }
     const newHash = crypto.createHash('sha256').update(parsed.buffer).digest('hex')
     patch.imageHash = newHash
-    if (newHash !== existing.imageHash) {
+    if ((patch.wallSlot || existing.wallSlot) === 'floor') {
+      patch.scanStatus = 'floor_surface'
+    } else if (newHash !== existing.imageHash) {
       const cached = await findAnalyzedProjectByHash(newHash)
       if (cached && Array.isArray(cached.analysisRecord.walls) && cached.analysisRecord.walls.length > 0) {
         incrementUsageStat('cached_analysis_reuse_count')
@@ -901,18 +909,31 @@ app.post('/api/rooms/:id/save', (req, res) => {
  * Explicit per-wall AI scanning with hash caching.
  */
 app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
+  const requestId = `req_${crypto.randomBytes(4).toString('hex')}`
   const wall = getRoomWallById(req.params.wallId)
   if (!wall || wall.roomProjectId !== req.params.roomId) {
-    return res.status(404).json({ error: 'Wall not found in this room.' })
+    return res.status(404).json({ requestId, error: 'Wall not found in this room.' })
   }
 
   const parsed = parseDataUrl(wall.originalImage)
   if (!parsed || parsed.error) {
-    return res.status(400).json({ error: 'Wall image is invalid or missing.' })
+    return res.status(400).json({ requestId, errorCode: 'invalid_image', error: 'Wall image is invalid or missing.' })
   }
 
   const forceReanalyze = Boolean(req.body?.forceReanalyze)
   const imageHash = wall.imageHash || crypto.createHash('sha256').update(parsed.buffer).digest('hex')
+  const logScanTrace = (fields) => {
+    console.log(
+      '[WallScanTrace]',
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        requestId,
+        wallId: wall.id,
+        imageHash: imageHash.slice(0, 16),
+        ...fields,
+      })
+    )
+  }
 
   // Reuse already-scanned wall data on the wall itself if unchanged
   if (
@@ -927,6 +948,7 @@ app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
   ) {
     incrementUsageStat('cached_analysis_reuse_count')
     const cachedModel = process.env.GEMINI_ANALYSIS_MODEL || 'gemini-3.5-flash'
+    logScanTrace({ cacheStatus: 'wall_cache_hit', scanLockStatus: 'unlocked', source429: 'none' })
     logGeminiRequest({
       wallId: wall.id,
       imageHash,
@@ -938,6 +960,7 @@ app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
       cached: true,
     })
     return res.json({
+      requestId,
       cached: true,
       geminiContacted: false,
       errorCode: 'cached_scan_reused',
@@ -954,6 +977,7 @@ app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
       incrementUsageStat('cached_analysis_reuse_count')
       const cachedModel =
         cached.analysisRecord.ai_model || process.env.GEMINI_ANALYSIS_MODEL || 'gemini-3.5-flash'
+      logScanTrace({ cacheStatus: 'hash_cache_hit', scanLockStatus: 'unlocked', source429: 'none' })
       logGeminiRequest({
         wallId: wall.id,
         imageHash,
@@ -978,6 +1002,7 @@ app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
         scanStatus: 'cached_scan_reused',
       })
       return res.json({
+        requestId,
         cached: true,
         geminiContacted: false,
         errorCode: 'cached_scan_reused',
@@ -990,10 +1015,13 @@ app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
   }
 
   if (inFlightWallScans.has(wall.id)) {
+    logScanTrace({ cacheStatus: 'cache_miss', scanLockStatus: 'locked_duplicate', source429: 'in_flight_lock' })
     return res.status(409).json({
+      requestId,
       error: 'A scan is already in progress for this wall.',
       userMessage: 'AI scan is already running for this wall. Please wait.',
       classification: 'scan_in_progress',
+      errorCode: 'scan_in_progress',
     })
   }
 
@@ -1009,9 +1037,12 @@ app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
     if (!hadCompletedScan) {
       updateRoomWallAndDesign(wall.id, { scanStatus: 'daily_quota_exhausted' })
     }
+    logScanTrace({ cacheStatus: 'cache_miss', scanLockStatus: 'unlocked', source429: 'daily_quota_guard' })
     return res.status(429).json({
+      requestId,
       status: 429,
       geminiContacted: false,
+      source429: 'daily_quota_guard',
       errorCode: 'daily_quota_exhausted',
       classification: 'daily_quota_exhausted',
       model: process.env.GEMINI_ANALYSIS_MODEL || 'gemini-3.5-flash',
@@ -1024,6 +1055,7 @@ app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
   }
 
   inFlightWallScans.add(wall.id)
+  logScanTrace({ cacheStatus: 'cache_miss', scanLockStatus: 'acquired', source429: 'none' })
   try {
     incrementUsageStat('total_analysis_requests')
     const { model, analysis } = await runDeduplicatedAnalysis({
@@ -1108,6 +1140,11 @@ app.post('/api/rooms/:roomId/walls/:wallId/scan', async (req, res) => {
     incrementUsageStat('failed_wall_scans')
     const model = process.env.GEMINI_ANALYSIS_MODEL || 'gemini-3.5-flash'
     const classified = classifyGeminiError(err, model, 'wall_scan')
+    logScanTrace({
+      cacheStatus: 'cache_miss',
+      scanLockStatus: 'released',
+      source429: classified.status === 429 ? 'upstream_gemini' : classified.classification,
+    })
     if (!hadCompletedScan) {
       const nextStatus =
         classified.classification === 'daily_quota_exhausted'

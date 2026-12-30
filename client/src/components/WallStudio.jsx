@@ -36,6 +36,11 @@ import {
 } from 'lucide-react'
 import RoomCube3D from './RoomCube3D'
 import { apiUrl } from '../utils/api'
+import {
+  computeSurfaceLayout,
+  detectMaterialLayoutMode,
+  getSurfacePhysicalDimensionsMm,
+} from '../utils/layoutEngine'
 import { getSampleRooms } from '../utils/sampleRooms'
 import {
   buildWallEditMaskDataUrl,
@@ -79,11 +84,17 @@ const LAST_ROOM_KEY = 'atelier_last_room_id'
 const DEFAULT_GRID_CONFIG = {
   showGrid: true,
   showGridLines: true,
-  mode: 'custom', // 'custom' | 'real'
+  mode: 'auto', // 'auto' | 'custom'
+  layoutMode: 'auto', // 'auto' | 'tile' | 'marble_slab' | 'wood_panel' | 'wallpaper'
+  slabMode: 'full_slab', // 'full_slab' | 'tile_marble'
+  orientation: 'horizontal', // 'horizontal' | 'vertical'
   cols: 8,
   rows: 4,
   tileWidthMm: 600,
   tileHeightMm: 1200,
+  slabWidthMm: 1600,
+  slabHeightMm: 3200,
+  panelGapMm: 4,
   groutMm: 3,
   groutColor: '#DCD5CA',
   groutOpacity: 0.85,
@@ -217,14 +228,74 @@ export default function WallStudio({
     return 'Not scanned'
   }
 
-  const effectiveCols =
-    gridConfig.mode === 'real'
-      ? Math.min(50, Math.max(1, Math.round(gridConfig.wallWidthMm / Math.max(50, gridConfig.tileWidthMm + gridConfig.groutMm))))
-      : gridConfig.cols
-  const effectiveRows =
-    gridConfig.mode === 'real'
-      ? Math.min(50, Math.max(1, Math.round(gridConfig.wallHeightMm / Math.max(50, gridConfig.tileHeightMm + gridConfig.groutMm))))
-      : gridConfig.rows
+  const detectedLayoutMode = useMemo(
+    () => detectMaterialLayoutMode(pendingMaterial, gridConfig.layoutMode),
+    [pendingMaterial, gridConfig.layoutMode]
+  )
+
+  const surfaceDimsMm = useMemo(
+    () =>
+      getSurfacePhysicalDimensionsMm({
+        slot: activeWallSlot,
+        roomWidthM: roomProject?.roomWidthM ?? 4.8,
+        roomDepthM: roomProject?.roomDepthM ?? 4.2,
+        roomHeightM: roomProject?.roomHeightM ?? 2.9,
+        customWidthMm: gridConfig.wallWidthMm,
+        customHeightMm: gridConfig.wallHeightMm,
+        hasMeasurements: gridConfig.hasWallMeasurements,
+      }),
+    [
+      activeWallSlot,
+      roomProject?.roomWidthM,
+      roomProject?.roomDepthM,
+      roomProject?.roomHeightM,
+      gridConfig.wallWidthMm,
+      gridConfig.wallHeightMm,
+      gridConfig.hasWallMeasurements,
+    ]
+  )
+
+  const activeLayout = useMemo(
+    () =>
+      computeSurfaceLayout({
+        surfaceWidthMm: surfaceDimsMm.surfaceWidthMm,
+        surfaceHeightMm: surfaceDimsMm.surfaceHeightMm,
+        materialWidthMm: gridConfig.tileWidthMm,
+        materialHeightMm: gridConfig.tileHeightMm,
+        slabWidthMm: gridConfig.slabWidthMm,
+        slabHeightMm: gridConfig.slabHeightMm,
+        groutMm: gridConfig.groutMm,
+        panelGapMm: gridConfig.panelGapMm,
+        orientation: gridConfig.orientation,
+        layoutMode: detectedLayoutMode,
+        slabMode: gridConfig.slabMode,
+        tilePattern: gridConfig.tilePattern,
+      }),
+    [
+      surfaceDimsMm,
+      gridConfig.tileWidthMm,
+      gridConfig.tileHeightMm,
+      gridConfig.slabWidthMm,
+      gridConfig.slabHeightMm,
+      gridConfig.groutMm,
+      gridConfig.panelGapMm,
+      gridConfig.orientation,
+      detectedLayoutMode,
+      gridConfig.slabMode,
+      gridConfig.tilePattern,
+    ]
+  )
+
+  const effectiveCols = gridConfig.mode === 'custom' ? gridConfig.cols : activeLayout.columns
+  const effectiveRows = gridConfig.mode === 'custom' ? gridConfig.rows : activeLayout.rows
+  const effectiveShowGrid =
+    detectedLayoutMode === 'wallpaper'
+      ? false
+      : detectedLayoutMode === 'marble_slab' && gridConfig.slabMode === 'full_slab'
+        ? activeLayout.showGrid && gridConfig.showGrid
+        : gridConfig.showGrid && activeLayout.showGrid
+  const effectiveGroutMm =
+    detectedLayoutMode === 'wallpaper' ? 0 : activeLayout.effectiveGroutMm
 
   const stepHorizontalGrid = (delta) => {
     setGridConfig((g) => {
@@ -338,7 +409,10 @@ export default function WallStudio({
       const d = rw.design || {}
       setGridConfig((prev) => ({
         ...prev,
-        mode: d.gridMode || 'custom',
+        mode: d.gridMode || 'auto',
+        layoutMode: d.layoutMode || 'auto',
+        slabMode: d.slabMode || 'full_slab',
+        orientation: d.orientation || 'horizontal',
         cols: d.gridColumns ?? 8,
         rows: d.gridRows ?? 4,
         groutMm: d.groutGap ?? 3,
@@ -348,6 +422,9 @@ export default function WallStudio({
         tilePattern: d.tilePattern || 'straight',
         tileWidthMm: d.tileWidthMm ?? 600,
         tileHeightMm: d.tileHeightMm ?? 1200,
+        slabWidthMm: d.slabWidthMm ?? 1600,
+        slabHeightMm: d.slabHeightMm ?? 3200,
+        panelGapMm: d.panelGapMm ?? 4,
         wallWidthMm: d.wallWidthMm ?? 3600,
         wallHeightMm: d.wallHeightMm ?? 2700,
         hasWallMeasurements: Boolean(d.hasWallMeasurements ?? false),
@@ -564,14 +641,25 @@ export default function WallStudio({
         ...gridConfig,
         cols: effectiveCols,
         rows: effectiveRows,
+        showGrid: effectiveShowGrid,
+        showGridLines: effectiveShowGrid,
+        groutMm: effectiveGroutMm,
       })
     }
     if (roomProject && activeRoomWallId) {
       syncActiveWallToRoom(
         {
+          surfaceType: activeWallSlot === 'floor' ? 'floor' : 'wall',
+          layoutMode: gridConfig.layoutMode,
+          slabMode: gridConfig.slabMode,
+          orientation: gridConfig.orientation,
+          slabWidthMm: gridConfig.slabWidthMm,
+          slabHeightMm: gridConfig.slabHeightMm,
+          panelGapMm: gridConfig.panelGapMm,
+          materialType: pendingMaterial?.materialType || null,
           gridColumns: effectiveCols,
           gridRows: effectiveRows,
-          groutGap: gridConfig.groutMm,
+          groutGap: effectiveGroutMm,
           groutColor: gridConfig.groutColor,
           groutOpacity: gridConfig.groutOpacity,
           groutStyle: gridConfig.groutStyle,
@@ -582,8 +670,8 @@ export default function WallStudio({
           wallHeightMm: gridConfig.wallHeightMm,
           hasWallMeasurements: gridConfig.hasWallMeasurements,
           gridMode: gridConfig.mode,
-          showGrid: gridConfig.showGrid,
-          showGridLines: gridConfig.showGridLines,
+          showGrid: effectiveShowGrid,
+          showGridLines: effectiveShowGrid,
           textureScale: gridConfig.textureScale,
           textureRotation: gridConfig.textureRotation,
           textureOffsetX: gridConfig.textureOffsetX,
@@ -1259,9 +1347,30 @@ export default function WallStudio({
 
   // 3D Room Cube: Upload & assign photo directly to a 3D wall slot
   // Independent per-wall AI scan (uses hash cache; never calls Gemini on material/grid/refresh)
-  const scanRoomWallById = async (roomId, wallId, width, height, forceReanalyze = false) => {
+  const scanRoomWallById = async (
+    roomId,
+    wallId,
+    width,
+    height,
+    forceReanalyze = false,
+    isExplicitRetry = false
+  ) => {
     if (!roomId || !wallId) return null
     if (inFlightWallScansRef.current.has(wallId)) return null
+    if (quotaExhausted && !isExplicitRetry && !forceReanalyze) {
+      setRoomProject((prev) =>
+        prev
+          ? {
+              ...prev,
+              walls: prev.walls.map((w) =>
+                w.id === wallId ? { ...w, scanStatus: 'daily_quota_exhausted' } : w
+              ),
+            }
+          : prev
+      )
+      setApiError('AI scanning quota exhausted. Please check your API quota or try again later.')
+      return null
+    }
 
     inFlightWallScansRef.current.add(wallId)
     setScanningWallId(wallId)
@@ -1346,6 +1455,20 @@ export default function WallStudio({
 
       const { dataUrl, width, height } = await readAndOptimizeImage(file)
       const existingOnSlot = roomProject?.walls?.find((w) => w.wallSlot === slot)
+      const isFloorSlot = slot === 'floor'
+      const floorPolys = [
+        {
+          id: 'floor-1',
+          label: 'Floor Surface',
+          selected: true,
+          polygon: [
+            { x: 0, y: 0 },
+            { x: 1, y: 0 },
+            { x: 1, y: 1 },
+            { x: 0, y: 1 },
+          ],
+        },
+      ]
       let targetWall = null
 
       if (existingOnSlot) {
@@ -1356,6 +1479,7 @@ export default function WallStudio({
             originalImage: dataUrl,
             wallName: file.name.replace(/\.[^/.]+$/, ''),
             wallSlot: slot,
+            ...(isFloorSlot ? { walls: floorPolys, scanStatus: 'floor_surface' } : {}),
           }),
         })
         const data = await res.json()
@@ -1378,7 +1502,7 @@ export default function WallStudio({
                 width,
                 height,
                 analyzeWithAi: false,
-                walls: [],
+                walls: isFloorSlot ? floorPolys : [],
               },
             ],
           }),
@@ -1392,7 +1516,7 @@ export default function WallStudio({
         }
       }
       setActiveWallSlot(slot)
-      if (targetWall) {
+      if (targetWall && !isFloorSlot) {
         const hasCachedMask =
           (targetWall.scanStatus === 'cached_scan_reused' ||
             targetWall.scanStatus === 'cached' ||
@@ -1604,13 +1728,101 @@ export default function WallStudio({
     }
   }
 
+  // Select any of the 5 surfaces (Front, Left, Right, Back, Floor) — creates Floor record locally if needed (0 AI calls)
+  const handleSelectSurface = async (slot) => {
+    setActiveWallSlot(slot)
+    const existing = roomProject?.walls?.find((w) => w.wallSlot === slot)
+    if (existing) {
+      loadRoomWallIntoEditor(existing)
+      return
+    }
+    if (slot === 'floor') {
+      try {
+        let targetRoomId = roomProject?.id
+        if (!targetRoomId) {
+          const cr = await fetch(apiUrl('/api/rooms'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ roomName: roomNameDraft || 'Living Room' }),
+          }).then((r) => r.json())
+          targetRoomId = cr.room.id
+          setRoomProject(cr.room)
+          localStorage.setItem(LAST_ROOM_KEY, targetRoomId)
+        }
+        const c = document.createElement('canvas')
+        c.width = 640
+        c.height = 480
+        const ctx = c.getContext('2d')
+        ctx.fillStyle = '#EAE4DA'
+        ctx.fillRect(0, 0, 640, 480)
+        const floorDataUrl = c.toDataURL('image/png')
+        const res = await fetch(apiUrl(`/api/rooms/${targetRoomId}/walls`), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            walls: [
+              {
+                wallName: 'Floor',
+                wallSlot: 'floor',
+                imageDataUrl: floorDataUrl,
+                width: 640,
+                height: 480,
+                analyzeWithAi: false,
+                walls: [
+                  {
+                    id: 'floor-1',
+                    label: 'Floor Surface',
+                    selected: true,
+                    polygon: [
+                      { x: 0, y: 0 },
+                      { x: 1, y: 0 },
+                      { x: 1, y: 1 },
+                      { x: 0, y: 1 },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+        })
+        const data = await res.json()
+        if (data.room) setRoomProject(data.room)
+        if (data.addedWalls?.[0]) loadRoomWallIntoEditor(data.addedWalls[0])
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   // Click any material thumbnail -> apply locally in <50ms (ZERO Gemini calls)
   const handleSelectMaterialThumbnail = async (mat) => {
     if (mat?.isCustom && mat?.referenceImage) {
       await loadImageElement(mat.referenceImage)
     }
+    const autoMode = detectMaterialLayoutMode(mat, 'auto')
+    const nextGrid = {
+      ...gridConfig,
+      mode: 'auto',
+      layoutMode: autoMode,
+      slabMode: autoMode === 'marble_slab' ? 'full_slab' : gridConfig.slabMode,
+    }
+    setGridConfig(nextGrid)
     setPendingMaterial(mat)
     onSelectMaterial(mat)
+    const nextLayout = computeSurfaceLayout({
+      surfaceWidthMm: surfaceDimsMm.surfaceWidthMm,
+      surfaceHeightMm: surfaceDimsMm.surfaceHeightMm,
+      materialWidthMm: nextGrid.tileWidthMm,
+      materialHeightMm: nextGrid.tileHeightMm,
+      slabWidthMm: nextGrid.slabWidthMm,
+      slabHeightMm: nextGrid.slabHeightMm,
+      groutMm: nextGrid.groutMm,
+      panelGapMm: nextGrid.panelGapMm,
+      orientation: nextGrid.orientation,
+      layoutMode: autoMode,
+      slabMode: nextGrid.slabMode,
+      tilePattern: nextGrid.tilePattern,
+    })
     const hasSelectedWall = walls.some((w) => w.selected && w.polygon?.length >= 3)
     if (!hasSelectedWall) {
       setDesignedImage(null)
@@ -1620,13 +1832,26 @@ export default function WallStudio({
       )
     } else {
       applyMaterialLocally(mat, walls, exclusions, activeVariation, {
-        ...gridConfig,
-        cols: effectiveCols,
-        rows: effectiveRows,
+        ...nextGrid,
+        cols: nextLayout.columns,
+        rows: nextLayout.rows,
+        showGrid: nextLayout.showGrid,
+        showGridLines: nextLayout.showGrid,
+        groutMm: nextLayout.effectiveGroutMm,
       })
     }
     if (roomProject && activeRoomWallId) {
-      syncActiveWallToRoom({ materialId: mat.id, designStatus: hasSelectedWall ? 'designed' : 'draft' })
+      syncActiveWallToRoom({
+        materialId: mat.id,
+        materialType: mat.materialType || mat.subcategory || null,
+        layoutMode: autoMode,
+        slabMode: nextGrid.slabMode,
+        gridMode: 'auto',
+        gridColumns: nextLayout.columns,
+        gridRows: nextLayout.rows,
+        showGrid: nextLayout.showGrid,
+        designStatus: hasSelectedWall ? 'designed' : 'draft',
+      })
     }
   }
 
@@ -2189,20 +2414,21 @@ export default function WallStudio({
           </div>
         </div>
 
-        {/* Four Independent Wall Cards: Front, Left, Right, Back */}
-        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+        {/* Five Independent Surface Cards: Front, Left, Right, Back, Floor */}
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
           {[
             { slot: 'front', label: 'Front Wall' },
             { slot: 'left', label: 'Left Wall' },
             { slot: 'right', label: 'Right Wall' },
             { slot: 'back', label: 'Back Wall' },
+            { slot: 'floor', label: 'Floor' },
           ].map(({ slot, label }) => {
             const rw = roomProject?.walls?.find((w) => w.wallSlot === slot) || null
             const isActive = rw ? rw.id === activeRoomWallId : activeWallSlot === slot
             const isScanning = rw && scanningWallId === rw.id
             const status = isScanning
               ? 'scan_in_progress'
-              : rw?.scanStatus || (rw ? 'scan_pending' : 'not_uploaded')
+              : rw?.scanStatus || (rw ? (slot === 'floor' ? 'floor_surface' : 'scan_pending') : 'not_uploaded')
             const hasFailed =
               status === 'scan_failed' ||
               status === 'daily_quota_exhausted' ||
@@ -2215,10 +2441,7 @@ export default function WallStudio({
               <div
                 key={slot}
                 data-testid={`wall-card-${slot}`}
-                onClick={() => {
-                  setActiveWallSlot(slot)
-                  if (rw) loadRoomWallIntoEditor(rw)
-                }}
+                onClick={() => handleSelectSurface(slot)}
                 className={`cursor-pointer rounded-xl border p-2.5 transition ${
                   isActive
                     ? 'border-[#1C1B19] bg-[#FAF6EF] ring-1 ring-[#1C1B19]'
@@ -2277,7 +2500,7 @@ export default function WallStudio({
                     {rw && hasFailed && (
                       <button
                         type="button"
-                        onClick={() => scanRoomWallById(roomProject.id, rw.id, null, null, false)}
+                        onClick={() => scanRoomWallById(roomProject.id, rw.id, null, null, false, true)}
                         className="rounded-lg bg-[#1C1B19] px-2 py-1 text-[10px] font-semibold text-white"
                       >
                         Retry
@@ -2377,7 +2600,7 @@ export default function WallStudio({
                   ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]
                 )
               }
-              onSelectWallBySlot={handleSelectWallBySlot}
+              onSelectWallBySlot={handleSelectSurface}
               onAssignWallPhoto={handleAssignWallPhoto}
               onReassignSlot={handleReassignSlot}
               onRemoveWall={handleDeleteRoomWall}
@@ -2392,8 +2615,8 @@ export default function WallStudio({
               }
               gridCols={effectiveCols}
               gridRows={effectiveRows}
-              showGrid={gridConfig.showGrid}
-              tilePattern={gridConfig.tilePattern}
+              showGrid={effectiveShowGrid}
+              tilePattern={activeLayout.effectivePattern}
               groutColor={gridConfig.groutColor}
               groutOpacity={gridConfig.groutOpacity}
             />
@@ -2895,6 +3118,338 @@ export default function WallStudio({
           )}
           </>
           )}
+
+          {/* Smart Material-Specific Layout Settings Panel (for active surface: Wall or Floor) */}
+          <div
+            data-testid="smart-layout-panel"
+            className="rounded-2xl border border-[#E5DDD0] bg-white p-4 shadow-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EFE8DC] pb-2.5">
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-[#1C1B19]">
+                  {activeWallSlot === 'floor' ? 'Floor' : `${activeWallSlot} Wall`} ·{' '}
+                  {detectedLayoutMode === 'marble_slab'
+                    ? 'Marble Slab Mode'
+                    : detectedLayoutMode === 'wood_panel'
+                      ? 'Wood Panel Mode'
+                      : detectedLayoutMode === 'wallpaper'
+                        ? 'Wallpaper Mode'
+                        : 'Tile Mode'}
+                </h4>
+                <p className="text-[11px] text-[#756E64]">
+                  Surface: {(surfaceDimsMm.surfaceWidthMm / 1000).toFixed(2)}m ×{' '}
+                  {(surfaceDimsMm.surfaceHeightMm / 1000).toFixed(2)}m · Calculated:{' '}
+                  <strong className="text-[#1C1B19]" data-testid="calculated-grid-dims">
+                    {effectiveCols} × {effectiveRows}
+                  </strong>
+                  {detectedLayoutMode === 'marble_slab' &&
+                    gridConfig.slabMode === 'full_slab' &&
+                    activeLayout.isContinuousSlab &&
+                    ' (Continuous Single Slab)'}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <select
+                  aria-label="Material layout mode"
+                  value={gridConfig.layoutMode}
+                  onChange={(e) =>
+                    setGridConfig((g) => ({ ...g, layoutMode: e.target.value, mode: 'auto' }))
+                  }
+                  className="rounded-lg border border-[#E5DDD0] bg-[#FAF8F5] px-2 py-1 text-[11px] font-semibold text-[#1C1B19]"
+                >
+                  <option value="auto">Auto ({detectedLayoutMode})</option>
+                  <option value="tile">Tile Mode</option>
+                  <option value="marble_slab">Marble Slab</option>
+                  <option value="wood_panel">Wood Panel</option>
+                  <option value="wallpaper">Wallpaper</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setGridConfig(DEFAULT_GRID_CONFIG)}
+                  className="rounded-lg border border-[#DFD7CA] bg-[#FAF8F5] px-2.5 py-1 text-[11px] font-semibold text-[#1C1B19] hover:border-[#B68F5E]"
+                >
+                  Reset Surface
+                </button>
+              </div>
+            </div>
+
+            {/* Mode-Specific Controls */}
+            {detectedLayoutMode === 'tile' && (
+              <div className="mt-3 grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-3">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Tile Width (mm)</span>
+                  <input
+                    type="number"
+                    min={100}
+                    max={3000}
+                    step={50}
+                    value={gridConfig.tileWidthMm}
+                    onChange={(e) =>
+                      setGridConfig((g) => ({ ...g, mode: 'auto', tileWidthMm: Number(e.target.value) || 300 }))
+                    }
+                    className="rounded-lg border border-[#E5DDD0] px-2 py-1 text-xs font-semibold"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Tile Height (mm)</span>
+                  <input
+                    type="number"
+                    min={100}
+                    max={3000}
+                    step={50}
+                    value={gridConfig.tileHeightMm}
+                    onChange={(e) =>
+                      setGridConfig((g) => ({ ...g, mode: 'auto', tileHeightMm: Number(e.target.value) || 300 }))
+                    }
+                    className="rounded-lg border border-[#E5DDD0] px-2 py-1 text-xs font-semibold"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Orientation</span>
+                  <select
+                    value={gridConfig.orientation}
+                    onChange={(e) => setGridConfig((g) => ({ ...g, mode: 'auto', orientation: e.target.value }))}
+                    className="rounded-lg border border-[#E5DDD0] px-2 py-1 text-xs font-semibold"
+                  >
+                    <option value="horizontal">Horizontal</option>
+                    <option value="vertical">Vertical</option>
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Grout Width (mm)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={15}
+                    value={gridConfig.groutMm}
+                    onChange={(e) =>
+                      setGridConfig((g) => ({ ...g, mode: 'auto', groutMm: Math.max(0, Number(e.target.value)) }))
+                    }
+                    className="rounded-lg border border-[#E5DDD0] px-2 py-1 text-xs font-semibold"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Grout Color</span>
+                  <input
+                    type="color"
+                    value={gridConfig.groutColor}
+                    onChange={(e) => setGridConfig((g) => ({ ...g, groutColor: e.target.value }))}
+                    className="h-7 w-full rounded-lg border border-[#E5DDD0]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Pattern</span>
+                  <select
+                    value={gridConfig.tilePattern}
+                    onChange={(e) => setGridConfig((g) => ({ ...g, tilePattern: e.target.value }))}
+                    className="rounded-lg border border-[#E5DDD0] px-2 py-1 text-xs font-semibold"
+                  >
+                    <option value="straight">Straight</option>
+                    <option value="brick">Brick / Running Bond</option>
+                    <option value="herringbone">Herringbone</option>
+                    <option value="diagonal">Diagonal</option>
+                    <option value="vertical-stack">Vertical Stack</option>
+                    <option value="horizontal-stack">Horizontal Stack</option>
+                  </select>
+                </label>
+              </div>
+            )}
+
+            {detectedLayoutMode === 'marble_slab' && (
+              <div className="mt-3 grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-3">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Marble Layout</span>
+                  <select
+                    value={gridConfig.slabMode}
+                    onChange={(e) => setGridConfig((g) => ({ ...g, mode: 'auto', slabMode: e.target.value }))}
+                    className="rounded-lg border border-[#E5DDD0] px-2 py-1 text-xs font-semibold"
+                  >
+                    <option value="full_slab">Full Slab (Default)</option>
+                    <option value="tile_marble">Tile-Style Marble</option>
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Slab Width (mm)</span>
+                  <input
+                    type="number"
+                    min={400}
+                    max={5000}
+                    step={100}
+                    value={gridConfig.slabWidthMm}
+                    onChange={(e) =>
+                      setGridConfig((g) => ({ ...g, mode: 'auto', slabWidthMm: Number(e.target.value) || 1600 }))
+                    }
+                    className="rounded-lg border border-[#E5DDD0] px-2 py-1 text-xs font-semibold"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Slab Height (mm)</span>
+                  <input
+                    type="number"
+                    min={400}
+                    max={5000}
+                    step={100}
+                    value={gridConfig.slabHeightMm}
+                    onChange={(e) =>
+                      setGridConfig((g) => ({ ...g, mode: 'auto', slabHeightMm: Number(e.target.value) || 3200 }))
+                    }
+                    className="rounded-lg border border-[#E5DDD0] px-2 py-1 text-xs font-semibold"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Vein Orientation</span>
+                  <select
+                    value={gridConfig.orientation}
+                    onChange={(e) => setGridConfig((g) => ({ ...g, mode: 'auto', orientation: e.target.value }))}
+                    className="rounded-lg border border-[#E5DDD0] px-2 py-1 text-xs font-semibold"
+                  >
+                    <option value="horizontal">Horizontal</option>
+                    <option value="vertical">Vertical</option>
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">
+                    Texture Scale ({gridConfig.textureScale.toFixed(1)}×)
+                  </span>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={2.5}
+                    step={0.1}
+                    value={gridConfig.textureScale}
+                    onChange={(e) => setGridConfig((g) => ({ ...g, textureScale: Number(e.target.value) }))}
+                    className="accent-[#1C1B19]"
+                  />
+                </label>
+              </div>
+            )}
+
+            {detectedLayoutMode === 'wood_panel' && (
+              <div className="mt-3 grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-3">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Panel Width (mm)</span>
+                  <input
+                    type="number"
+                    min={100}
+                    max={2400}
+                    step={50}
+                    value={gridConfig.tileWidthMm}
+                    onChange={(e) =>
+                      setGridConfig((g) => ({ ...g, mode: 'auto', tileWidthMm: Number(e.target.value) || 300 }))
+                    }
+                    className="rounded-lg border border-[#E5DDD0] px-2 py-1 text-xs font-semibold"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Panel Height (mm)</span>
+                  <input
+                    type="number"
+                    min={200}
+                    max={3600}
+                    step={100}
+                    value={gridConfig.tileHeightMm}
+                    onChange={(e) =>
+                      setGridConfig((g) => ({ ...g, mode: 'auto', tileHeightMm: Number(e.target.value) || 2400 }))
+                    }
+                    className="rounded-lg border border-[#E5DDD0] px-2 py-1 text-xs font-semibold"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Orientation</span>
+                  <select
+                    value={gridConfig.orientation}
+                    onChange={(e) => setGridConfig((g) => ({ ...g, mode: 'auto', orientation: e.target.value }))}
+                    className="rounded-lg border border-[#E5DDD0] px-2 py-1 text-xs font-semibold"
+                  >
+                    <option value="vertical">Vertical Slats</option>
+                    <option value="horizontal">Horizontal Slats</option>
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Panel Gap (mm)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={20}
+                    value={gridConfig.panelGapMm}
+                    onChange={(e) =>
+                      setGridConfig((g) => ({ ...g, mode: 'auto', panelGapMm: Math.max(0, Number(e.target.value)) }))
+                    }
+                    className="rounded-lg border border-[#E5DDD0] px-2 py-1 text-xs font-semibold"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">
+                    Texture Scale ({gridConfig.textureScale.toFixed(1)}×)
+                  </span>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={2.5}
+                    step={0.1}
+                    value={gridConfig.textureScale}
+                    onChange={(e) => setGridConfig((g) => ({ ...g, textureScale: Number(e.target.value) }))}
+                    className="accent-[#1C1B19]"
+                  />
+                </label>
+              </div>
+            )}
+
+            {detectedLayoutMode === 'wallpaper' && (
+              <div className="mt-3 grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-4">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">
+                    Scale ({gridConfig.textureScale.toFixed(1)}×)
+                  </span>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={2.5}
+                    step={0.1}
+                    value={gridConfig.textureScale}
+                    onChange={(e) => setGridConfig((g) => ({ ...g, textureScale: Number(e.target.value) }))}
+                    className="accent-[#1C1B19]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Repeat ({gridConfig.textureRepeat}×)</span>
+                  <input
+                    type="range"
+                    min={1}
+                    max={6}
+                    step={1}
+                    value={gridConfig.textureRepeat}
+                    onChange={(e) => setGridConfig((g) => ({ ...g, textureRepeat: Number(e.target.value) }))}
+                    className="accent-[#1C1B19]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Offset X</span>
+                  <input
+                    type="range"
+                    min={-0.5}
+                    max={0.5}
+                    step={0.05}
+                    value={gridConfig.textureOffsetX}
+                    onChange={(e) => setGridConfig((g) => ({ ...g, textureOffsetX: Number(e.target.value) }))}
+                    className="accent-[#1C1B19]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[10px] font-semibold text-[#6A6359]">Offset Y</span>
+                  <input
+                    type="range"
+                    min={-0.5}
+                    max={0.5}
+                    step={0.05}
+                    value={gridConfig.textureOffsetY}
+                    onChange={(e) => setGridConfig((g) => ({ ...g, textureOffsetY: Number(e.target.value) }))}
+                    className="accent-[#1C1B19]"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* RIGHT SIDEBAR: Filters + Scrollable Grid of Large Material Thumbnails */}
